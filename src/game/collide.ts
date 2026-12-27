@@ -11,51 +11,73 @@ export interface Contact { nx: number; nz: number; depth: number }
 export function pushOut(p: { x: number; z: number }, r: number, segments: readonly SegmentCollider[], circles: readonly CircleCollider[], out: Contact): Contact | null {
   let hit = false
   out.depth = 0
-  for (const s of segments) {
-    const ex = s.bx - s.ax, ez = s.bz - s.az
-    const len2 = ex * ex + ez * ez
-    let t = len2 > 0 ? ((p.x - s.ax) * ex + (p.z - s.az) * ez) / len2 : 0
-    t = t < 0 ? 0 : t > 1 ? 1 : t
-    const dx = p.x - (s.ax + ex * t), dz = p.z - (s.az + ez * t)
-    const d = Math.hypot(dx, dz)
+  let px = p.x, pz = p.z
+  for (let i = 0; i < segments.length; i++) {
+    const s = segments[i]
     const min = s.r + r
-    if (d < min) {
+    // cheap bounding-box reject before segment projection
+    const ax = s.ax, bx = s.bx
+    if (ax < bx ? (px < ax - min || px > bx + min) : (px < bx - min || px > ax + min)) continue
+    const az = s.az, bz = s.bz
+    if (az < bz ? (pz < az - min || pz > bz + min) : (pz < bz - min || pz > az + min)) continue
+    const ex = bx - ax, ez = bz - az
+    const len2 = ex * ex + ez * ez
+    let t = len2 > 0 ? ((px - ax) * ex + (pz - az) * ez) / len2 : 0
+    t = t < 0 ? 0 : t > 1 ? 1 : t
+    const dx = px - (ax + ex * t), dz = pz - (az + ez * t)
+    const d2 = dx * dx + dz * dz
+    if (d2 < min * min) {
+      const d = Math.sqrt(d2)
       if (d <= 1e-5) {
         // dead on the core line (a grid point on a wall): out along the wall's normal
         const l = Math.sqrt(len2)
         const nx = l > 0 ? -ez / l : 1, nz = l > 0 ? ex / l : 0
-        p.x += nx * min
-        p.z += nz * min
+        px += nx * min
+        pz += nz * min
         if (min > out.depth) { out.nx = nx; out.nz = nz; out.depth = min }
         hit = true
         continue
       }
       const depth = min - d
-      p.x += (dx / d) * depth
-      p.z += (dz / d) * depth
-      if (depth > out.depth) { out.nx = dx / d; out.nz = dz / d; out.depth = depth }
+      const inv = 1 / d
+      px += dx * inv * depth
+      pz += dz * inv * depth
+      if (depth > out.depth) { out.nx = dx * inv; out.nz = dz * inv; out.depth = depth }
       hit = true
     }
   }
-  for (const c of circles) {
+  for (let i = 0; i < circles.length; i++) {
+    const c = circles[i]
     if (c.r <= 0) continue
-    const dx = p.x - c.x, dz = p.z - c.z
-    const d = Math.hypot(dx, dz)
     const min = c.r + r
-    if (d <= 1e-5) {
-      // dead on its centre: out along +x
-      p.x += min
-      if (min > out.depth) { out.nx = 1; out.nz = 0; out.depth = min }
-      hit = true
-    } else if (d < min) {
-      const depth = min - d
-      p.x += (dx / d) * depth
-      p.z += (dz / d) * depth
-      if (depth > out.depth) { out.nx = dx / d; out.nz = dz / d; out.depth = depth }
-      hit = true
+    const dx = px - c.x
+    if (dx > min || dx < -min) continue
+    const dz = pz - c.z
+    if (dz > min || dz < -min) continue
+    const d2 = dx * dx + dz * dz
+    if (d2 < min * min) {
+      const d = Math.sqrt(d2)
+      if (d <= 1e-5) {
+        // dead on its centre: out along +x
+        px += min
+        if (min > out.depth) { out.nx = 1; out.nz = 0; out.depth = min }
+        hit = true
+      } else {
+        const depth = min - d
+        const inv = 1 / d
+        px += dx * inv * depth
+        pz += dz * inv * depth
+        if (depth > out.depth) { out.nx = dx * inv; out.nz = dz * inv; out.depth = depth }
+        hit = true
+      }
     }
   }
-  return hit ? out : null
+  if (hit) {
+    p.x = px
+    p.z = pz
+    return out
+  }
+  return null
 }
 
 /**

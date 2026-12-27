@@ -49,11 +49,12 @@ export function decodeTransformerAsset(manifest: TransformerManifest, buffer: Ar
     geometry: decodeGeometry(buffer, record),
   })))
   const nodeCount = manifest.nodes.length
-  const tracks = new Float32Array(buffer, manifest.tracks, manifest.frames * nodeCount * 7)
-  const lift = new Float32Array(buffer, manifest.lift, manifest.frames)
+  // Copy the compact animation tracks out of the large binary so the raw asset buffer can be garbage-collected.
+  const tracks = new Float32Array(buffer, manifest.tracks, manifest.frames * nodeCount * 7).slice()
+  const lift = new Float32Array(buffer, manifest.lift, manifest.frames).slice()
   const scales = manifest.scales === undefined ? undefined
-    : new Float32Array(buffer, manifest.scales, manifest.frames * nodeCount * 3)
-  const morph = manifest.morph === undefined ? undefined : new Float32Array(buffer, manifest.morph, manifest.frames)
+    : new Float32Array(buffer, manifest.scales, manifest.frames * nodeCount * 3).slice()
+  const morph = manifest.morph === undefined ? undefined : new Float32Array(buffer, manifest.morph, manifest.frames).slice()
   return { manifest, meshes, tracks, scales, lift, morph }
 }
 
@@ -88,12 +89,20 @@ export function decodeGeometry(buffer: ArrayBuffer, record: MeshRecord): BufferG
 
 /** Quantized positions over their box, decoded. */
 function positions(buffer: ArrayBuffer, offset: number, n: number, min: [number, number, number], max: [number, number, number]): Float32Array {
-  const quantized = new Int16Array(buffer, offset, n * 3)
-  const position = new Float32Array(n * 3)
-  for (let axis = 0; axis < 3; axis++) {
-    const lo = min[axis]
-    const span = (max[axis] - lo) / 65535
-    for (let i = 0; i < n; i++) position[i * 3 + axis] = lo + (quantized[i * 3 + axis] + 32768) * span
+  const len = n * 3
+  const quantized = new Int16Array(buffer, offset, len)
+  const position = new Float32Array(len)
+  const lo0 = min[0], lo1 = min[1], lo2 = min[2]
+  const s0 = (max[0] - lo0) / 65535
+  const s1 = (max[1] - lo1) / 65535
+  const s2 = (max[2] - lo2) / 65535
+  const b0 = lo0 + 32768 * s0
+  const b1 = lo1 + 32768 * s1
+  const b2 = lo2 + 32768 * s2
+  for (let i = 0; i < len; i += 3) {
+    position[i] = b0 + quantized[i] * s0
+    position[i + 1] = b1 + quantized[i + 1] * s1
+    position[i + 2] = b2 + quantized[i + 2] * s2
   }
   return position
 }
@@ -102,22 +111,39 @@ function positions(buffer: ArrayBuffer, offset: number, n: number, min: [number,
 function normals(buffer: ArrayBuffer, offset: number, n: number): Float32Array {
   const octahedral = new Int16Array(buffer, offset, n * 2)
   const normal = new Float32Array(n * 3)
-  for (let i = 0; i < n; i++) {
-    let x = octahedral[i * 2] / 32767
-    let y = octahedral[i * 2 + 1] / 32767
-    const z = 1 - Math.abs(x) - Math.abs(y)
+  const inv = 1 / 32767
+  for (let i = 0, o2 = 0, o3 = 0; i < n; i++, o2 += 2, o3 += 3) {
+    let x = octahedral[o2] * inv
+    let y = octahedral[o2 + 1] * inv
+    const ax = x < 0 ? -x : x, ay = y < 0 ? -y : y
+    const z = 1 - ax - ay
     if (z < 0) {
-      const ox = x
-      x = (1 - Math.abs(y)) * Math.sign(ox || 1)
-      y = (1 - Math.abs(ox)) * Math.sign(y || 1)
+      const nx = (1 - ay) * (x < 0 ? -1 : 1)
+      const ny = (1 - ax) * (y < 0 ? -1 : 1)
+      x = nx
+      y = ny
     }
-    const length = Math.hypot(x, y, z) || 1
-    normal[i * 3] = x / length
-    normal[i * 3 + 1] = y / length
-    normal[i * 3 + 2] = z / length
+    const lenSq = x * x + y * y + z * z
+    const invLen = lenSq > 0 ? 1 / Math.sqrt(lenSq) : 1
+    normal[o3] = x * invLen
+    normal[o3 + 1] = y * invLen
+    normal[o3 + 2] = z * invLen
   }
   return normal
 }
+
+const BOX_DIRS = (() => {
+  const out = new Float64Array(26 * 3)
+  let o = 0
+  for (let x = -1; x <= 1; x++) for (let y = -1; y <= 1; y++) for (let z = -1; z <= 1; z++) {
+    if (!x && !y && !z) continue
+    const inv = 1 / Math.sqrt(x * x + y * y + z * z)
+    out[o++] = x * inv
+    out[o++] = y * inv
+    out[o++] = z * inv
+  }
+  return out
+})()
 
 /**
  * 26-direction extreme vertices of a node's geometry (cheap ground contact),
@@ -125,26 +151,51 @@ function normals(buffer: ArrayBuffer, offset: number, n: number): Float32Array {
  * extreme in several directions is kept once.
  */
 export function supportPoints(geometries: BufferGeometry[], extra: Vector3[] = []): Vector3[] {
-  const dirs: Vector3[] = []
-  for (let x = -1; x <= 1; x++) for (let y = -1; y <= 1; y++) for (let z = -1; z <= 1; z++) {
-    if (x || y || z) dirs.push(new Vector3(x, y, z).normalize())
+  const dirCount = 26 + extra.length
+  let dirs: Float64Array
+  if (extra.length === 0) {
+    dirs = BOX_DIRS
+  } else {
+    dirs = new Float64Array(dirCount * 3)
+    dirs.set(BOX_DIRS)
+    for (let k = 0; k < extra.length; k++) {
+      const o = (26 + k) * 3
+      dirs[o] = extra[k].x; dirs[o + 1] = extra[k].y; dirs[o + 2] = extra[k].z
+    }
   }
-  dirs.push(...extra)
-  const best = dirs.map(() => ({ d: -Infinity, p: new Vector3() }))
-  const v = new Vector3()
+  const bestD = new Float64Array(dirCount).fill(-Infinity)
+  const bestP = new Float64Array(dirCount * 3)
   for (const geometry of geometries) {
     const position = geometry.getAttribute('position')
-    for (let i = 0; i < position.count; i++) {
-      v.fromBufferAttribute(position, i)
-      for (let k = 0; k < dirs.length; k++) {
-        const d = v.dot(dirs[k])
-        if (d > best[k].d) { best[k].d = d; best[k].p.copy(v) }
+    const count = position.count
+    const raw = (position as { isInterleavedBufferAttribute?: boolean }).isInterleavedBufferAttribute ? null : position.array
+    for (let i = 0; i < count; i++) {
+      let vx: number, vy: number, vz: number
+      if (raw) {
+        const o = i * 3
+        vx = raw[o]; vy = raw[o + 1]; vz = raw[o + 2]
+      } else {
+        vx = position.getX(i); vy = position.getY(i); vz = position.getZ(i)
+      }
+      for (let k = 0, d3 = 0; k < dirCount; k++, d3 += 3) {
+        const d = vx * dirs[d3] + vy * dirs[d3 + 1] + vz * dirs[d3 + 2]
+        if (d > bestD[k]) {
+          bestD[k] = d
+          bestP[d3] = vx; bestP[d3 + 1] = vy; bestP[d3 + 2] = vz
+        }
       }
     }
   }
   const out: Vector3[] = []
-  for (const b of best) {
-    if (Number.isFinite(b.d) && !out.some((p) => p.equals(b.p))) out.push(b.p)
+  for (let k = 0, d3 = 0; k < dirCount; k++, d3 += 3) {
+    if (!Number.isFinite(bestD[k])) continue
+    const px = bestP[d3], py = bestP[d3 + 1], pz = bestP[d3 + 2]
+    let dup = false
+    for (let j = 0; j < out.length; j++) {
+      const p = out[j]
+      if (p.x === px && p.y === py && p.z === pz) { dup = true; break }
+    }
+    if (!dup) out.push(new Vector3(px, py, pz))
   }
   return out
 }

@@ -57,6 +57,13 @@ export class Dust {
 	fill = 0;
 	/** the share of new puffs kept now */
 	private keep = 1;
+	/** dense list of live slot indices and inverse map for O(live) updates */
+	private readonly active = new Int32Array( MAX );
+	private readonly activePos = new Int32Array( MAX ).fill( - 1 );
+	private activeCount = 0;
+	private toneMin = MAX;
+	private toneMax = - 1;
+	private warming = false;
 
 	constructor( scene, ground: Ground, surface: CitadelFloor | null = null ) {
 
@@ -115,6 +122,7 @@ export class Dust {
 		this.mesh.count = MAX;
 		this.mesh.frustumCulled = false;
 		this.mesh.renderOrder = 2;
+		this.mesh.visible = false;
 		scene.add( this.mesh );
 
 		this.wind = new THREE.Vector3( 0.7, 0, 0.25 );
@@ -130,18 +138,38 @@ export class Dust {
 		const floor = this.ground.height( x, z );
 		this.floor[ i ] = floor;
 		this.aTone.array[ i ] = this.surface?.surface( x, z ) === 'ceramic' ? 1 : 0;
-		this.aTone.addUpdateRange( i, 1 );
-		this.aTone.needsUpdate = true;
-		this.pos.set( [ x, floor + y, z ], i * 3 );
-		this.vel.set( [ vx, vy, vz ], i * 3 );
+		if ( i < this.toneMin ) this.toneMin = i;
+		if ( i > this.toneMax ) this.toneMax = i;
+		const j = i * 3;
+		this.pos[ j ] = x;
+		this.pos[ j + 1 ] = floor + y;
+		this.pos[ j + 2 ] = z;
+		this.vel[ j ] = vx;
+		this.vel[ j + 1 ] = vy;
+		this.vel[ j + 2 ] = vz;
 		this.age[ i ] = 0;
 		this.life[ i ] = life * ( 0.75 + Math.random() * 0.5 );
 		this.s0[ i ] = size * ( 0.7 + Math.random() * 0.6 );
 		this.s1[ i ] = this.s0[ i ] + grow * ( 0.7 + Math.random() * 0.6 );
 		this.a0[ i ] = alpha;
 		this.spin[ i ] = ( Math.random() - 0.5 ) * 0.6;
-		this.aData.array[ i * 4 + 2 ] = Math.random();
-		this.aData.array[ i * 4 + 3 ] = Math.random() * 6.28;
+		const k = i * 4;
+		this.aData.array[ k + 2 ] = Math.random();
+		this.aData.array[ k + 3 ] = Math.random() * 6.28;
+		if ( this.activePos[ i ] < 0 ) {
+
+			this.activePos[ i ] = this.activeCount;
+			this.active[ this.activeCount ++ ] = i;
+
+		}
+		this.mesh.visible = true;
+
+	}
+
+	warm( on: boolean ): void {
+
+		this.warming = on;
+		this.mesh.visible = on || this.activeCount > 0;
 
 	}
 
@@ -271,11 +299,34 @@ export class Dust {
 
 	update( dt ) {
 
-		const P = this.pos, V = this.vel, D = this.aData.array, O = this.aPos.array;
-		const drag = Math.exp( - 1.8 * dt );
-		let fill = 0;
-		for ( let i = 0; i < MAX; i ++ ) {
+		if ( this.toneMax >= this.toneMin ) {
 
+			this.aTone.addUpdateRange( this.toneMin, this.toneMax - this.toneMin + 1 );
+			this.aTone.needsUpdate = true;
+			this.toneMin = MAX;
+			this.toneMax = - 1;
+
+		}
+		if ( this.activeCount === 0 ) {
+
+			this.fill = 0;
+			this.keep = 1;
+			this.mesh.visible = this.warming;
+			return;
+
+		}
+
+		const P = this.pos, V = this.vel, D = this.aData.array, O = this.aPos.array;
+		const active = this.active, activePos = this.activePos;
+		const drag = Math.exp( - 1.8 * dt );
+		const windX = this.wind.x * ( 1 - drag ), windZ = this.wind.z * ( 1 - drag );
+		let fill = 0;
+		let minSlot = MAX, maxSlot = - 1;
+		for ( let a = this.activeCount - 1; a >= 0; a -- ) {
+
+			const i = active[ a ];
+			if ( i < minSlot ) minSlot = i;
+			if ( i > maxSlot ) maxSlot = i;
 			const age = ( this.age[ i ] += dt );
 			const t = age / this.life[ i ];
 			const j = i * 3, k = i * 4;
@@ -283,27 +334,36 @@ export class Dust {
 
 				D[ k ] = 0;
 				D[ k + 1 ] = 0;
+				const last = active[ -- this.activeCount ];
+				active[ a ] = last;
+				activePos[ last ] = a;
+				activePos[ i ] = - 1;
 				continue;
 
 			}
 
-			V[ j ] = V[ j ] * drag + this.wind.x * ( 1 - drag );
+			V[ j ] = V[ j ] * drag + windX;
 			V[ j + 1 ] = V[ j + 1 ] * drag + ( 0.12 - 0.25 * ( 1 - t ) ) * dt;
-			V[ j + 2 ] = V[ j + 2 ] * drag + this.wind.z * ( 1 - drag );
+			V[ j + 2 ] = V[ j + 2 ] * drag + windZ;
 			P[ j ] += V[ j ] * dt;
 			P[ j + 1 ] += V[ j + 1 ] * dt;
 			P[ j + 2 ] += V[ j + 2 ] * dt;
 
-			const size = this.s0[ i ] + ( this.s1[ i ] - this.s0[ i ] ) * ( 1 - Math.pow( 1 - t, 2.2 ) );
+			const oneMinusT = 1 - t;
+			const size = this.s0[ i ] + ( this.s1[ i ] - this.s0[ i ] ) * ( 1 - Math.pow( oneMinusT, 2.2 ) );
 			// keep the billboard centre above the ground so it doesn't slice into it
 			const y = Math.max( P[ j + 1 ], this.floor[ i ] + size * 0.32 );
 			O[ j ] = P[ j ]; O[ j + 1 ] = y; O[ j + 2 ] = P[ j + 2 ];
-			const alpha = this.a0[ i ] * Math.min( 1, t * 8 ) * Math.pow( 1 - t, 1.6 );
+			const alpha = this.a0[ i ] * Math.min( 1, t * 8 ) * Math.pow( oneMinusT, 1.6 );
 			if ( t > 0.5 && alpha < FADED ) {
 
 				this.age[ i ] = 1e9;
 				D[ k ] = 0;
 				D[ k + 1 ] = 0;
+				const last = active[ -- this.activeCount ];
+				active[ a ] = last;
+				activePos[ last ] = a;
+				activePos[ i ] = - 1;
 				continue;
 
 			}
@@ -316,8 +376,16 @@ export class Dust {
 
 		this.fill = fill;
 		this.keep = fill > FILL_CEILING ? ( FILL_CEILING / fill ) ** 2 : 1;
-		this.aPos.needsUpdate = true;
-		this.aData.needsUpdate = true;
+		if ( maxSlot >= minSlot ) {
+
+			const span = maxSlot - minSlot + 1;
+			this.aPos.addUpdateRange( minSlot * 3, span * 3 );
+			this.aPos.needsUpdate = true;
+			this.aData.addUpdateRange( minSlot * 4, span * 4 );
+			this.aData.needsUpdate = true;
+
+		}
+		this.mesh.visible = this.warming || this.activeCount > 0;
 
 	}
 

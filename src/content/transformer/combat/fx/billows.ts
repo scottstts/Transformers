@@ -125,10 +125,14 @@ export class Billows {
   }
 
   emit(b: BillowBurst): void {
-    const [A0, A1, A2, A3] = this.a.map((a) => a.array as Float32Array)
+    const A0 = this.a[0].array as Float32Array
+    const A1 = this.a[1].array as Float32Array
+    const A2 = this.a[2].array as Float32Array
+    const A3 = this.a[3].array as Float32Array
     const F = this.floor.array as Float32Array
     const ground = this.ground.height(b.at.x, b.at.z)
     const start = this.cursor
+    const j = b.jitter ?? 0
     for (let n = 0; n < b.count; n++) {
       const i = this.cursor
       this.cursor = (this.cursor + 1) % MAX
@@ -137,24 +141,44 @@ export class Billows {
       const speed = b.speed[0] + (b.speed[1] - b.speed[0]) * Math.random()
       const life = b.life[0] + (b.life[1] - b.life[0]) * Math.random()
       const grow = 0.75 + 0.5 * Math.random()
-      const j = b.jitter ?? 0
-      A0.set([b.at.x + (Math.random() - 0.5) * j, b.at.y + (Math.random() - 0.5) * j, b.at.z + (Math.random() - 0.5) * j, this.clock], i * 4)
-      A1.set([_d.x * speed, _d.y * speed, _d.z * speed, life], i * 4)
-      A2.set([b.size[0] * grow, b.size[1] * grow, b.heat * (0.85 + 0.3 * Math.random()), b.drag], i * 4)
-      A3.set([b.buoyancy, Math.random(), b.tone, b.opacity], i * 4)
+      const o = i * 4
+      A0[o] = b.at.x + (Math.random() - 0.5) * j
+      A0[o + 1] = b.at.y + (Math.random() - 0.5) * j
+      A0[o + 2] = b.at.z + (Math.random() - 0.5) * j
+      A0[o + 3] = this.clock
+      A1[o] = _d.x * speed
+      A1[o + 1] = _d.y * speed
+      A1[o + 2] = _d.z * speed
+      A1[o + 3] = life
+      A2[o] = b.size[0] * grow
+      A2[o + 1] = b.size[1] * grow
+      A2[o + 2] = b.heat * (0.85 + 0.3 * Math.random())
+      A2[o + 3] = b.drag
+      A3[o] = b.buoyancy
+      A3[o + 1] = Math.random()
+      A3[o + 2] = b.tone
+      A3[o + 3] = b.opacity
       F[i] = ground
-      this.liveUntil = Math.max(this.liveUntil, this.clock + life)
+      if (this.clock + life > this.liveUntil) this.liveUntil = this.clock + life
     }
     const count = Math.min(b.count, MAX)
-    for (const a of [...this.a, this.floor]) {
-      const n = a.itemSize
-      if (start + count <= MAX) a.addUpdateRange(start * n, count * n)
+    const wrapped = start + count > MAX
+    const tail = MAX - start, head = start + count - MAX
+    for (let ai = 0; ai < 4; ai++) {
+      const attr = this.a[ai]
+      if (!wrapped) attr.addUpdateRange(start * 4, count * 4)
       else {
-        a.addUpdateRange(start * n, (MAX - start) * n)
-        a.addUpdateRange(0, (start + count - MAX) * n)
+        attr.addUpdateRange(start * 4, tail * 4)
+        attr.addUpdateRange(0, head * 4)
       }
-      a.needsUpdate = true
+      attr.needsUpdate = true
     }
+    if (!wrapped) this.floor.addUpdateRange(start, count)
+    else {
+      this.floor.addUpdateRange(start, tail)
+      this.floor.addUpdateRange(0, head)
+    }
+    this.floor.needsUpdate = true
     this.mesh.visible = true
   }
 

@@ -2,7 +2,9 @@ import type { BufferGeometry, Mesh } from 'three/webgpu'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
 import { fetchAssetBytes, fetchAssetJson, type AssetProgress } from '../../../assets'
-import type { CitadelPlanData } from './plan'
+import { citadelPlan, type CitadelPlan, type CitadelPlanData } from './plan'
+import { CitadelFloor } from './floor'
+import { CitadelDistricts } from './districts'
 import { splitHalo } from './halo'
 
 /** The citadel's material slots and detail classes (blender/citadel_build, tasks/citadel.md sections 7 and 10). */
@@ -20,9 +22,30 @@ export interface CitadelPart {
   motion?: 'halo'
 }
 
+/** Plan-derived spatial structures built as soon as `citadel.plan.json` arrives, in parallel with `citadel.glb`. */
+export interface CitadelPrepared {
+  plan: CitadelPlan
+  floor: CitadelFloor
+  districts: CitadelDistricts
+}
+
 export interface CitadelAsset {
   plan: CitadelPlanData
   parts: CitadelPart[]
+  prepared?: CitadelPrepared
+}
+
+function startMeshoptWorkers(): boolean {
+  if (typeof Worker === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') return false
+  const cores = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4
+  const count = Math.max(1, Math.min(4, cores))
+  if (count <= 1) return false
+  try {
+    MeshoptDecoder.useWorkers(count)
+    return true
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -31,11 +54,26 @@ export interface CitadelAsset {
  * follows the geometry, the bulk of it.
  */
 export async function loadCitadelAsset(progress?: AssetProgress): Promise<CitadelAsset> {
-  const [plan, glb] = await Promise.all([
-    fetchAssetJson<CitadelPlanData>('citadel.plan.json', 'Citadel plan'),
-    fetchAssetBytes('citadel.glb', 'Citadel geometry', progress),
-  ])
-  return decodeCitadel(plan, glb)
+  const workers = startMeshoptWorkers()
+  // Build plan, floor and district tables as soon as the small plan JSON lands, while the GLB is still downloading.
+  const planReady = fetchAssetJson<CitadelPlanData>('citadel.plan.json', 'Citadel plan').then((planData) => {
+    const plan = citadelPlan(planData)
+    return {
+      planData,
+      prepared: { plan, floor: new CitadelFloor(plan), districts: new CitadelDistricts(plan) },
+    }
+  })
+  try {
+    const [{ planData, prepared }, glb] = await Promise.all([
+      planReady,
+      fetchAssetBytes('citadel.glb', 'Citadel geometry', progress),
+    ])
+    const asset = await decodeCitadel(planData, glb)
+    asset.prepared = prepared
+    return asset
+  } finally {
+    if (workers) MeshoptDecoder.useWorkers(0)
+  }
 }
 
 /**

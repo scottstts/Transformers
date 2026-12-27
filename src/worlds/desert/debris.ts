@@ -119,7 +119,9 @@ export class Debris {
 	burst( center: THREE.Vector3, speed: number, count: number, dir: THREE.Vector3, spread: number, size: number, concrete = false ): void {
 
 		const A0 = this.a0.array as Float32Array, A1 = this.a1.array as Float32Array, A2 = this.a2.array as Float32Array;
+		const K = this.kind.array as Float32Array, F = this.floor.array as Float32Array;
 		const start = this.cursor;
+		const concreteFlag = concrete ? 1 : 0;
 		for ( let n = 0; n < count; n ++ ) {
 
 			const i = this.cursor;
@@ -135,39 +137,45 @@ export class Debris {
 			const r = Math.random() * 0.6 * size;
 			const a = Math.random() * Math.PI * 2;
 			const px = center.x + Math.cos( a ) * r, pz = center.z + Math.sin( a ) * r;
-			const start = this.ground.height( px, pz ) + 0.15 + Math.random() * 0.3;
+			const h0 = this.ground.height( px, pz );
+			const startY = h0 + 0.15 + Math.random() * 0.3;
 			// where it comes down: the flight to the ground under its landing, found twice over
-			let floor = this.ground.height( px, pz );
+			let floor = h0;
 			for ( let k = 0; k < 2; k ++ ) {
 
-				const drop = Math.max( start - floor - s * 0.25, 0 );
+				const drop = Math.max( startY - floor - s * 0.25, 0 );
 				const t = ( y * v + Math.sqrt( y * v * y * v + 2 * GRAVITY * drop ) ) / GRAVITY;
 				floor = this.ground.height( px + x * v * t, pz + z * v * t );
 
 			}
-			A0.set( [ px, start - floor, pz, this.clock ], i * 4 );
-			A1.set( [ x * v, y * v, z * v, s ], i * 4 );
-			( this.floor.array as Float32Array )[ i ] = floor;
+			const o = i * 4;
+			A0[ o ] = px; A0[ o + 1 ] = startY - floor; A0[ o + 2 ] = pz; A0[ o + 3 ] = this.clock;
+			A1[ o ] = x * v; A1[ o + 1 ] = y * v; A1[ o + 2 ] = z * v; A1[ o + 3 ] = s;
+			F[ i ] = floor;
 			const ax = Math.random() * 2 - 1, ay = Math.random() * 2 - 1, az = Math.random() * 2 - 1;
-			const al = Math.hypot( ax, ay, az ) || 1;
-			A2.set( [ ax / al, ay / al, az / al, ( 3 + Math.random() * 9 ) * ( Math.random() < 0.5 ? - 1 : 1 ) ], i * 4 );
-			( this.kind.array as Float32Array )[ i ] = concrete ? 1 : 0;
+			const invAl = 1 / ( Math.hypot( ax, ay, az ) || 1 );
+			A2[ o ] = ax * invAl; A2[ o + 1 ] = ay * invAl; A2[ o + 2 ] = az * invAl;
+			A2[ o + 3 ] = ( 3 + Math.random() * 9 ) * ( Math.random() < 0.5 ? - 1 : 1 );
+			K[ i ] = concreteFlag;
 
 		}
 		const n = Math.min( count, MAX );
-		for ( const a of [ this.a0, this.a1, this.a2, this.kind, this.floor ] ) {
+		const wrapped = start + n > MAX;
+		const tail = MAX - start, head = start + n - MAX;
+		const mark = ( attr: THREE.InstancedBufferAttribute ): void => {
 
-			const k = a.itemSize;
-			if ( start + n <= MAX ) a.addUpdateRange( start * k, n * k );
+			const k = attr.itemSize;
+			if ( ! wrapped ) attr.addUpdateRange( start * k, n * k );
 			else {
 
-				a.addUpdateRange( start * k, ( MAX - start ) * k );
-				a.addUpdateRange( 0, ( start + n - MAX ) * k );
+				attr.addUpdateRange( start * k, tail * k );
+				attr.addUpdateRange( 0, head * k );
 
 			}
-			a.needsUpdate = true;
+			attr.needsUpdate = true;
 
-		}
+		};
+		mark( this.a0 ); mark( this.a1 ); mark( this.a2 ); mark( this.kind ); mark( this.floor );
 		this.liveUntil = this.clock + REST + SINK;
 		this.mesh.visible = true;
 

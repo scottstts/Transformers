@@ -32,3 +32,22 @@ export function spearTake(sound: SpearSound, variant: number, rate: number): Flo
   const seed = 0x5bea + (sound === 'poke' ? 0 : 7919) + variant * 104729
   return synthesise(SPEAR_MODELS[sound], GRIDS[sound], seed, rate, VARIATION[sound], PEAK[sound])
 }
+
+const bufferCache = new WeakMap<BaseAudioContext, Record<SpearSound, AudioBuffer[]>>()
+
+/** Rendered spear takes cached once per audio context, shared by Bat's spear and the citadel commanders' lances. */
+export function spearBuffers(ctx: BaseAudioContext): Record<SpearSound, AudioBuffer[]> {
+  let takes = bufferCache.get(ctx)
+  if (takes) return takes
+  takes = { poke: [], slash: [] }
+  for (const sound of ['poke', 'slash'] as const) {
+    for (let v = 0; v < SPEAR_TAKES[sound]; v++) {
+      const data = spearTake(sound, v, ctx.sampleRate)
+      const buffer = ctx.createBuffer(1, data.length, ctx.sampleRate)
+      buffer.copyToChannel(data, 0)
+      takes[sound].push(buffer)
+    }
+  }
+  bufferCache.set(ctx, takes)
+  return takes
+}

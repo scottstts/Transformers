@@ -3,7 +3,6 @@ import type { CommanderCue } from '../../content/commander/moves'
 import { CommanderAudio } from '../../content/commander/audio'
 import type { AudioMix } from '../../audio/mix'
 import type { Citadel, Sector, Spawn } from '../../worlds/desert/citadel'
-import { insidePolygon } from '../../worlds/desert/citadel/polygon'
 import { pushOut, type Contact } from '../collide'
 import { CALL_OFF } from './garrison'
 import { wrap } from '../math'
@@ -330,8 +329,8 @@ export function beatPoints(citadel: Citadel, home: Sector): Array<{ x: number; z
     const q = { x: at[0] + Math.sin(a) * r * BEAT_RING, z: at[1] + Math.cos(a) * r * BEAT_RING }
     for (let i = 0; i < 4 && pushOut(q, COMMANDER.radius + 0.3, plan.segments, plan.circles, contact); i++) { /* pushed clear */ }
     if (pushOut({ x: q.x, z: q.z }, COMMANDER.radius, plan.segments, plan.circles, contact)) continue
-    if (!plan.floor.some((f) => insidePolygon(f.polygon, q.x, q.z))) continue
     const p = citadel.toWorld(q.x, q.z)
+    if (Number.isNaN(citadel.floor.height(p.x, p.z))) continue
     if (citadel.sector(p.x, p.z) !== home.index) continue
     out.push(p)
   }

@@ -69,10 +69,14 @@ function rng(seed: number): () => number {
   }
 }
 
+const modeCache = new Map<number, Mode[]>()
+
 /** One object's modes: the shell cluster with its twins, and the body. */
 function modesOf(object: number): Mode[] {
+  let modes = modeCache.get(object)
+  if (modes) return modes
   const r = rng(0x5eed + object * 7919)
-  const modes: Mode[] = []
+  modes = []
   const t60 = (f: number): number => Math.min(T60_RANGE[1], Math.max(T60_RANGE[0], T60_800 * (800 / f) ** T60_SLOPE))
   for (let i = 0; i < CLUSTER + HIGH; i++) {
     const [lo, hi] = i < CLUSTER ? BAND : HIGH_BAND
@@ -85,6 +89,7 @@ function modesOf(object: number): Mode[] {
     }
   }
   modes.push({ f: BODY[0] + (BODY[1] - BODY[0]) * r(), a: BODY_LEVEL, t60: BODY_T60, fixed: true })
+  modeCache.set(object, modes)
   return modes
 }
 
@@ -96,44 +101,117 @@ export function canStrike(object: number, strike: number, rate: number): Float32
   // the contact: a few micro-contacts, the first the hardest, each a short burst of noise, high-passed
   const drive = new Float32Array(n)
   const contacts = CONTACTS[0] + Math.floor(r() * (CONTACTS[1] - CONTACTS[0] + 1))
+  let rawEnd = 0
   for (let c = 0; c < contacts; c++) {
     const at = c === 0 ? 0 : Math.round(r() * CONTACT_SPREAD * rate)
     const level = c === 0 ? 1 : 0.25 + 0.6 * r()
     const tau = (CONTACT_DECAY[0] + (CONTACT_DECAY[1] - CONTACT_DECAY[0]) * r()) * rate
-    for (let i = at; i < Math.min(n, at + Math.round(tau * 7)); i++) drive[i] += level * (r() * 2 - 1) * Math.exp(-(i - at) / tau)
+    const end = Math.min(n, at + Math.round(tau * 7))
+    if (end > rawEnd) rawEnd = end
+    const decay = Math.exp(-1 / tau)
+    let env = level
+    for (let i = at; i < end; i++) {
+      drive[i] += env * (r() * 2 - 1)
+      env *= decay
+    }
   }
   // the contact scraping on between the micro-contacts
   const scrape = SCRAPE_DECAY * rate
-  for (let i = 0; i < Math.min(n, Math.round(scrape * 7)); i++) drive[i] += SCRAPE * (r() * 2 - 1) * Math.exp(-i / scrape)
+  const scrapeEnd = Math.min(n, Math.round(scrape * 7))
+  if (scrapeEnd > rawEnd) rawEnd = scrapeEnd
+  const scrapeDecay = Math.exp(-1 / scrape)
+  let scrapeEnv = SCRAPE
+  for (let i = 0; i < scrapeEnd; i++) {
+    drive[i] += scrapeEnv * (r() * 2 - 1)
+    scrapeEnv *= scrapeDecay
+  }
   // one-pole high-pass (~200 Hz): the contact's own thump is small; the body mode carries the low end
   const hp = Math.exp(-2 * Math.PI * 200 / rate)
-  for (let i = n - 1; i > 0; i--) drive[i] -= drive[i - 1] * hp
+  const driveEnd = Math.min(n, rawEnd + 1)
+  for (let i = driveEnd - 1; i > 0; i--) drive[i] -= drive[i - 1] * hp
   // the shell: every mode rings from the contact, weighted by where this strike landed
-  for (const m of modesOf(object)) {
+  const modes = modesOf(object)
+  const count = modes.length
+  const b1s = new Float64Array(count), b2s = new Float64Array(count), gs = new Float64Array(count)
+  const invRate = 1 / rate
+  const twoPiInvRate = 2 * Math.PI * invRate
+  for (let k = 0; k < count; k++) {
+    const m = modes[k]
     const w = m.fixed ? m.a : m.a * (0.15 + 0.85 * r())
-    const theta = 2 * Math.PI * m.f / rate
+    const theta = twoPiInvRate * m.f
     const rad = Math.exp(-6.91 / (m.t60 * rate))
-    const b1 = 2 * rad * Math.cos(theta), b2 = -rad * rad
-    const g = w * Math.sin(theta)
+    b1s[k] = 2 * rad * Math.cos(theta)
+    b2s[k] = -rad * rad
+    gs[k] = w * Math.sin(theta)
+  }
+  let k = 0
+  for (; k + 3 < count; k += 4) {
+    const b10 = b1s[k], b20 = b2s[k], g0 = gs[k]
+    const b11 = b1s[k + 1], b21 = b2s[k + 1], g1 = gs[k + 1]
+    const b12 = b1s[k + 2], b22 = b2s[k + 2], g2 = gs[k + 2]
+    const b13 = b1s[k + 3], b23 = b2s[k + 3], g3 = gs[k + 3]
+    let y10 = 0, y20 = 0, y11 = 0, y21 = 0, y12 = 0, y22 = 0, y13 = 0, y23 = 0
+    for (let i = 0; i < driveEnd; i++) {
+      const d = drive[i]
+      const y0 = g0 * d + b10 * y10 + b20 * y20
+      const y1 = g1 * d + b11 * y11 + b21 * y21
+      const y2 = g2 * d + b12 * y12 + b22 * y22
+      const y3 = g3 * d + b13 * y13 + b23 * y23
+      out[i] += y0 + y1 + y2 + y3
+      y20 = y10; y10 = y0
+      y21 = y11; y11 = y1
+      y22 = y12; y12 = y2
+      y23 = y13; y13 = y3
+    }
+    for (let i = driveEnd; i < n; i++) {
+      const y0 = b10 * y10 + b20 * y20
+      const y1 = b11 * y11 + b21 * y21
+      const y2 = b12 * y12 + b22 * y22
+      const y3 = b13 * y13 + b23 * y23
+      out[i] += y0 + y1 + y2 + y3
+      y20 = y10; y10 = y0
+      y21 = y11; y11 = y1
+      y22 = y12; y12 = y2
+      y23 = y13; y13 = y3
+      if ((i & 255) === 0
+        && Math.abs(y10) + Math.abs(y20) + Math.abs(y11) + Math.abs(y21)
+        + Math.abs(y12) + Math.abs(y22) + Math.abs(y13) + Math.abs(y23) < 1e-12) break
+    }
+  }
+  for (; k < count; k++) {
+    const b1 = b1s[k], b2 = b2s[k], g = gs[k]
     let y1 = 0, y2 = 0
-    for (let i = 0; i < n; i++) {
+    for (let i = 0; i < driveEnd; i++) {
       const y = g * drive[i] + b1 * y1 + b2 * y2
       out[i] += y
-      y2 = y1
-      y1 = y
+      y2 = y1; y1 = y
+    }
+    for (let i = driveEnd; i < n; i++) {
+      const y = b1 * y1 + b2 * y2
+      out[i] += y
+      y2 = y1; y1 = y
+      if ((i & 255) === 0 && Math.abs(y1) + Math.abs(y2) < 1e-12) break
     }
   }
   // the crack of the contact itself on top of the ring
   let ring = 0
-  for (let i = 0; i < n; i++) ring = Math.max(ring, Math.abs(out[i]))
-  for (let i = 0; i < n; i++) out[i] += drive[i] * CRACK * ring
+  for (let i = 0; i < n; i++) {
+    const v = Math.abs(out[i])
+    if (v > ring) ring = v
+  }
+  const crackGain = CRACK * ring
+  for (let i = 0; i < driveEnd; i++) out[i] += drive[i] * crackGain
   // fade the last 20 ms, normalise
   const fade = Math.round(0.02 * rate)
   let peak = 0
   for (let i = 0; i < n; i++) {
     if (i > n - fade) out[i] *= (n - i) / fade
-    peak = Math.max(peak, Math.abs(out[i]))
+    const v = Math.abs(out[i])
+    if (v > peak) peak = v
   }
-  if (peak > 0) for (let i = 0; i < n; i++) out[i] *= 0.9 / peak
+  if (peak > 0) {
+    const norm = 0.9 / peak
+    for (let i = 0; i < n; i++) out[i] *= norm
+  }
   return out
 }

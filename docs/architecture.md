@@ -21,7 +21,7 @@ The desert's citadel (`src/worlds/desert/citadel/`, citadel.md) is exported worl
 `GameSession.switchCharacter` swaps cars in either form, fighting or not, inside a fortress or out: a combo or a raised guard is simply dropped. Asked during a transformation, a jump or a special it waits for it to end (the world runs on meanwhile; the freeze starts only once it is swapping) instead of refusing: refusing made the menu look broken until the right moment was hit. The selection is locked while a car loads. A car is built the first time it is chosen:
 - download its vehicle and weapon assets together; the roster load promise is typed as `PlayableTransformerAsset`, so it cannot report ready without the weapon;
 - place it where the current car stands;
-- compile its shaders against the live scene's lighting (`compileAsync(object, camera, scene)`), then keep the combat weapon/effects warm through the hidden settle frames so geometry uploads plus the weapon cast-shadow pipeline are submitted before the cover lifts.
+- warm its model, vehicle effects, combat weapon and combat effects directly through the covered HDR+MRT settle frames (with culling off) so pipelines and geometry uploads finish before the cover lifts, then reset temporal history.
 
 Built cars stay cached (GPU resources warm) for switching back. On the swap:
 - the old car's voices stop;
@@ -40,7 +40,7 @@ The game is held through `GameSession.hold(reason, held)`, and it runs again onc
 
 ## Audio
 
-`src/audio/mix.ts` owns the one AudioContext, the bus compressor, air lowpass, the outdoor reverb and the pre-rendered textures. Entry loading creates the context and textures, prepares the starting car's silent continuous voices, and renders the soldier strike bank. Playback still resumes on the first user interaction. A first-use car prepares its silent voices while its switch cover is up. `dispose()` stops continuous voices when the car leaves the scene; cached cars rebuild those voices when they play again.
+`src/audio/mix.ts` owns the one AudioContext, the bus compressor, air lowpass, the outdoor reverb and the pre-rendered textures. Entry loading builds the shared context and textures while assets are downloading, prepares the starting car's silent continuous voices, and renders the soldier and commander banks (Bat's spear and the commanders share one cached take bank per audio context). Playback still resumes on the first user interaction. A first-use car prepares its silent voices while its switch cover is up. `dispose()` stops continuous voices when the car leaves the scene; cached cars rebuild those voices when they play again.
 
 ## World and motion
 

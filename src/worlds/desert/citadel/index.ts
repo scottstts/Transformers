@@ -1,4 +1,4 @@
-import { Group, Mesh, MeshStandardNodeMaterial, Sphere, Vector3, type Camera, type Material, type Scene, type WebGPURenderer } from 'three/webgpu'
+import { Group, Mesh, MeshStandardNodeMaterial, Sphere, Vector3, type BufferGeometry, type Camera, type Material, type Scene, type WebGPURenderer } from 'three/webgpu'
 import { normalWorld, positionWorld } from 'three/tsl'
 import type { CircleCollider, SegmentCollider } from '../../../game/types'
 import { ColliderGrid } from '../../../game/collide'
@@ -10,7 +10,7 @@ import { CitadelDistricts } from './districts'
 import { createCitadelMaterials } from './materials'
 import { SkyVisibility } from './sky-visibility'
 import { buildDrifts } from './drifts'
-import { cameraChunks } from './camera-chunks'
+import { cameraChunks, transformPositions } from './camera-chunks'
 import { HALO_SPEED, HALO_Z } from './halo'
 
 export { outsideSector, type CitadelPlan, type Gate, type Post, type Sector, type SectorRole, type Spawn, type Surface } from './plan'
@@ -69,12 +69,13 @@ export class Citadel {
   private clock = 0
 
   constructor(scene: Scene, asset: CitadelAsset) {
-    const plan = this.plan = citadelPlan(asset.plan)
+    const prepared = asset.prepared
+    const plan = this.plan = prepared ? prepared.plan : citadelPlan(asset.plan)
     const site = plan.site
     this.c = Math.cos(site.yaw)
     this.s = Math.sin(site.yaw)
-    this.floor = new CitadelFloor(plan)
-    this.districts = new CitadelDistricts(plan)
+    this.floor = prepared ? prepared.floor : new CitadelFloor(plan)
+    this.districts = prepared ? prepared.districts : new CitadelDistricts(plan)
     this.materials = createCitadelMaterials()
 
     this.group.name = 'citadel'
@@ -131,14 +132,21 @@ export class Citadel {
     this.grid = new ColliderGrid(this.segments, this.circles)
     this.exclusions = [{ x: site.x, z: site.z, r: plan.barrier + 6 }]
 
+    // Transform each non-detail solid geometry into world space once and reuse across camera chunks and AO rasterization.
+    const worldCache = new Map<BufferGeometry, Float32Array>()
+    for (const { mesh, part } of meshes) {
+      if (part.lod === 'detail' || NOT_OBSTACLES.has(part.slot)) continue
+      worldCache.set(part.geometry, transformPositions(part.geometry, mesh.matrixWorld))
+    }
+
     const solid = asset.parts.filter((p) => p.lod === 'mass' && !NOT_OBSTACLES.has(p.slot)).map((p) => p.geometry)
-    this.cameraMeshes = cameraChunks(solid, this.group.matrixWorld)
+    this.cameraMeshes = cameraChunks(solid, this.group.matrixWorld, worldCache)
 
     // the ambient occlusion of its massing and articulation (detail is too slight to matter), on every lit material
     const { x0, z0, x1, z1 } = plan.bounds
     const half = Math.max(-x0, x1, -z0, z1) + 20
     const occluders = meshes.filter(({ part }) => part.lod !== 'detail').map(({ mesh }) => mesh)
-    this.skyVisibility = new SkyVisibility(occluders, this.floor, site.x, site.z, half)
+    this.skyVisibility = new SkyVisibility(occluders, this.floor, site.x, site.z, half, worldCache)
     for (const material of Object.values(this.materials)) {
       if (material instanceof MeshStandardNodeMaterial) material.aoNode = this.skyVisibility.node(positionWorld, normalWorld)
     }

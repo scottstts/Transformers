@@ -1,4 +1,4 @@
-import { Box3, Group, MathUtils, Matrix4, Mesh, Quaternion, Vector3, type Material, type Node, type UniformNode } from 'three/webgpu'
+import { Group, MathUtils, Matrix4, Mesh, Quaternion, Vector3, type Material, type Node, type UniformNode } from 'three/webgpu'
 import { Fn, attribute, mix, normalGeometry, normalLocal, normalize, positionGeometry, positionPrevious, uniform } from 'three/tsl'
 import type { TransformerAsset } from '../asset/loader'
 import { supportPoints } from '../asset/loader'
@@ -223,14 +223,30 @@ export class TransformerModel {
     if (options.rollSupport) this.rollSupport(asset)
     this.pose(1, null)
     if (options.braces) this.braces = new Braces(options.braces, (name) => this.index(name), this.world)
-    const bounds = new Box3()
+    let minY = Infinity, maxY = -Infinity
     this.root.traverse((object) => {
       const mesh = object as Mesh
       if (!mesh.isMesh) return
       const points = mesh.geometry.getAttribute('morphPosition') ?? mesh.geometry.getAttribute('position')
-      for (let i = 0; i < points.count; i++) bounds.expandByPoint(_v.fromBufferAttribute(points, i).applyMatrix4(mesh.matrixWorld))
+      const e = mesh.matrixWorld.elements
+      const m1 = e[1], m5 = e[5], m9 = e[9], m13 = e[13]
+      const count = points.count
+      const raw = (points as { isInterleavedBufferAttribute?: boolean }).isInterleavedBufferAttribute ? null : points.array
+      if (raw) {
+        for (let i = 0, len = count * 3; i < len; i += 3) {
+          const y = m1 * raw[i] + m5 * raw[i + 1] + m9 * raw[i + 2] + m13
+          if (y < minY) minY = y
+          if (y > maxY) maxY = y
+        }
+      } else {
+        for (let i = 0; i < count; i++) {
+          const y = m1 * points.getX(i) + m5 * points.getY(i) + m9 * points.getZ(i) + m13
+          if (y < minY) minY = y
+          if (y > maxY) maxY = y
+        }
+      }
     })
-    this.robotHeight = bounds.max.y - bounds.min.y
+    this.robotHeight = maxY - minY
     this.pose(0, null)
   }
 
@@ -284,23 +300,40 @@ export class TransformerModel {
     const count = this.nodes.length
     const stride = count * 7
     const tr = this.tracks
+    const exact0 = a === 0
+    const exact1 = a === 1
+    const baseOff = exact1 ? (f0 + 1) * stride : f0 * stride
+    const scales = this.scaleTracks
+    const scaleBase = exact1 ? (f0 + 1) * count * 3 : f0 * count * 3
     for (let i = 0; i < count; i++) {
-      const o0 = f0 * stride + i * 7
-      const o1 = o0 + stride
-      _t.set(tr[o0] + (tr[o1] - tr[o0]) * a, tr[o0 + 1] + (tr[o1 + 1] - tr[o0 + 1]) * a, tr[o0 + 2] + (tr[o1 + 2] - tr[o0 + 2]) * a)
-      _q.set(tr[o0 + 3], tr[o0 + 4], tr[o0 + 5], tr[o0 + 6])
-      _q1.set(tr[o1 + 3], tr[o1 + 4], tr[o1 + 5], tr[o1 + 6])
-      _q.slerp(_q1, a)
-      _s.copy(ONE)
-      if (this.scaleTracks) {
-        const scales = this.scaleTracks
-        const s0 = (f0 * count + i) * 3
-        const s1 = s0 + count * 3
-        _s.set(
-          scales[s0] + (scales[s1] - scales[s0]) * a,
-          scales[s0 + 1] + (scales[s1 + 1] - scales[s0 + 1]) * a,
-          scales[s0 + 2] + (scales[s1 + 2] - scales[s0 + 2]) * a,
-        )
+      if (exact0 || exact1) {
+        const o = baseOff + i * 7
+        _t.set(tr[o], tr[o + 1], tr[o + 2])
+        _q.set(tr[o + 3], tr[o + 4], tr[o + 5], tr[o + 6])
+        if (scales) {
+          const s = scaleBase + i * 3
+          _s.set(scales[s], scales[s + 1], scales[s + 2])
+        } else {
+          _s.copy(ONE)
+        }
+      } else {
+        const o0 = f0 * stride + i * 7
+        const o1 = o0 + stride
+        _t.set(tr[o0] + (tr[o1] - tr[o0]) * a, tr[o0 + 1] + (tr[o1 + 1] - tr[o0 + 1]) * a, tr[o0 + 2] + (tr[o1 + 2] - tr[o0 + 2]) * a)
+        _q.set(tr[o0 + 3], tr[o0 + 4], tr[o0 + 5], tr[o0 + 6])
+        _q1.set(tr[o1 + 3], tr[o1 + 4], tr[o1 + 5], tr[o1 + 6])
+        _q.slerp(_q1, a)
+        if (scales) {
+          const s0 = (f0 * count + i) * 3
+          const s1 = s0 + count * 3
+          _s.set(
+            scales[s0] + (scales[s1] - scales[s0]) * a,
+            scales[s0 + 1] + (scales[s1 + 1] - scales[s0 + 1]) * a,
+            scales[s0 + 2] + (scales[s1 + 2] - scales[s0 + 2]) * a,
+          )
+        } else {
+          _s.copy(ONE)
+        }
       }
       if (this.bakedChain[i]) {
         // the baked pose of a carrying bone's chain, or of a carried node's, before the live skeleton takes it

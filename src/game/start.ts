@@ -1,5 +1,6 @@
 import { GpuHost } from '../platform/webgpu'
 import { GameSession } from './session'
+import { AudioMix } from '../audio/mix'
 import { ROSTER, loadRosterAsset, rosterEntry, saveVehicle, savedVehicle } from '../content/roster'
 import { VehicleMenu } from '../ui/vehicle-menu'
 import { CinemaBars, EnergyMeter } from '../ui/energy-meter'
@@ -36,8 +37,11 @@ export async function startGame(setStage: (stage: string) => void): Promise<Game
     setStage(`Loading citadel ${mb} / ${Math.round(total / 1e6)} MB`)
   })
   citadelLoad.catch(() => undefined)
+  const audio = new AudioMix()
   try {
     await host.initialize()
+    // Build the shared audio graph and noise textures while assets are still downloading.
+    audio.prepare()
     setStage(`Loading ${entry.label} model`)
     const asset = await host.observe(assetLoad)
     setStage('Loading soldier model')
@@ -49,7 +53,7 @@ export async function startGame(setStage: (stage: string) => void): Promise<Game
     const citadel = await host.observe(citadelLoad)
     citadelStage = false
     setStage('Building game world')
-    const session = new GameSession(host.renderer, sizingCamera, entry, asset, soldiers, commander, citadel, (error) => host.fail(error))
+    const session = new GameSession(host.renderer, sizingCamera, entry, asset, soldiers, commander, citadel, (error) => host.fail(error), audio)
     setStage('Preparing audio')
     session.prepareAudio()
     setStage('Compiling shaders')
@@ -62,6 +66,7 @@ export async function startGame(setStage: (stage: string) => void): Promise<Game
     host.renderer.setAnimationLoop(() => session.frame())
     return session
   } catch (error) {
+    void audio.ctx?.close()
     host.dispose()
     throw error
   }

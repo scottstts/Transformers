@@ -75,16 +75,19 @@ export class TyreTracks {
 		const index = new Uint16Array( CAPACITY * 6 );
 		for ( let q = 0; q < CAPACITY; q ++ ) {
 
-			const v = q * 4;
-			index.set( [ v, v + 2, v + 1, v + 1, v + 2, v + 3 ], q * 6 );
+			const v = q * 4, o = q * 6;
+			index[ o ] = v; index[ o + 1 ] = v + 2; index[ o + 2 ] = v + 1;
+			index[ o + 3 ] = v + 1; index[ o + 4 ] = v + 2; index[ o + 5 ] = v + 3;
 
 		}
 		geometry.setIndex( new THREE.BufferAttribute( index, 1 ) );
+		geometry.setDrawRange( 0, 0 );
 
 		this.mesh = new THREE.Mesh( geometry, this.material( terrain ) );
 		this.mesh.frustumCulled = false;
 		this.mesh.receiveShadow = true;
 		this.mesh.renderOrder = 1;
+		this.mesh.visible = false;
 		scene.add( this.mesh );
 
 	}
@@ -126,24 +129,49 @@ export class TyreTracks {
 		const S = this.plowAttr.array as Float32Array;
 		// the sideways share of the slide, toward +u (across) or -u
 		const plow = ( slide.z * tx - slide.x * tz ) / Math.max( Math.hypot( slide.x, slide.z ), 0.01 );
-		const corners = [ [ s.lx, s.lz, 1, s.v ], [ s.rx, s.rz, - 1, s.v ], [ lx, lz, 1, s.v + d ], [ rx, rz, - 1, s.v + d ] ];
-		for ( let k = 0; k < 4; k ++ ) {
+		const tNow = this.time.value, serial = this.written;
+		const v0 = s.v, v1 = v0 + d;
+		const base = q * 4;
+		let po = base * 3, to = base * 4;
+		P[ po ] = s.lx; P[ po + 1 ] = LIFT; P[ po + 2 ] = s.lz;
+		T[ to ] = 1; T[ to + 1 ] = v0; T[ to + 2 ] = tNow; T[ to + 3 ] = serial;
+		F[ to ] = tx; F[ to + 1 ] = tz; F[ to + 2 ] = slip; F[ to + 3 ] = w;
+		S[ base ] = plow;
 
-			const [ x, z, u, v ] = corners[ k ];
-			const i = q * 4 + k;
-			P.set( [ x, LIFT, z ], i * 3 );
-			T.set( [ u, v, this.time.value, this.written ], i * 4 );
-			F.set( [ tx, tz, slip, w ], i * 4 );
-			S[ i ] = plow;
+		po += 3; to += 4;
+		P[ po ] = s.rx; P[ po + 1 ] = LIFT; P[ po + 2 ] = s.rz;
+		T[ to ] = - 1; T[ to + 1 ] = v0; T[ to + 2 ] = tNow; T[ to + 3 ] = serial;
+		F[ to ] = tx; F[ to + 1 ] = tz; F[ to + 2 ] = slip; F[ to + 3 ] = w;
+		S[ base + 1 ] = plow;
 
-		}
+		po += 3; to += 4;
+		P[ po ] = lx; P[ po + 1 ] = LIFT; P[ po + 2 ] = lz;
+		T[ to ] = 1; T[ to + 1 ] = v1; T[ to + 2 ] = tNow; T[ to + 3 ] = serial;
+		F[ to ] = tx; F[ to + 1 ] = tz; F[ to + 2 ] = slip; F[ to + 3 ] = w;
+		S[ base + 2 ] = plow;
+
+		po += 3; to += 4;
+		P[ po ] = rx; P[ po + 1 ] = LIFT; P[ po + 2 ] = rz;
+		T[ to ] = - 1; T[ to + 1 ] = v1; T[ to + 2 ] = tNow; T[ to + 3 ] = serial;
+		F[ to ] = tx; F[ to + 1 ] = tz; F[ to + 2 ] = slip; F[ to + 3 ] = w;
+		S[ base + 3 ] = plow;
 		if ( q < this.firstDirty ) this.flush(); // ring wrapped: upload the tail first
 		if ( this.firstDirty < 0 ) this.firstDirty = q;
 		this.dirtyCount = q - this.firstDirty + 1;
 
 		this.written ++;
-		s.x = p.x; s.z = p.z; s.v += d;
+		if ( this.written <= CAPACITY ) this.mesh.geometry.setDrawRange( 0, this.written * 6 );
+		this.mesh.visible = true;
+		s.x = p.x; s.z = p.z; s.v = v1;
 		s.lx = lx; s.lz = lz; s.rx = rx; s.rz = rz;
+
+	}
+
+	warm( on: boolean ): void {
+
+		const count = Math.min( this.written, CAPACITY );
+		this.mesh.geometry.setDrawRange( 0, on && count === 0 ? 6 : count * 6 );
+		this.mesh.visible = on || count > 0;
 
 	}
 
@@ -160,13 +188,15 @@ export class TyreTracks {
 	private flush(): void {
 
 		if ( this.firstDirty < 0 ) return;
-		const q0 = this.firstDirty, n = this.dirtyCount;
-		for ( const [ a, size ] of [ [ this.position, 3 ], [ this.track, 4 ], [ this.frameAttr, 4 ], [ this.plowAttr, 1 ] ] as const ) {
-
-			a.addUpdateRange( q0 * 4 * size, n * 4 * size );
-			a.needsUpdate = true;
-
-		}
+		const q0 = this.firstDirty * 4, n = this.dirtyCount * 4;
+		this.position.addUpdateRange( q0 * 3, n * 3 );
+		this.position.needsUpdate = true;
+		this.track.addUpdateRange( q0 * 4, n * 4 );
+		this.track.needsUpdate = true;
+		this.frameAttr.addUpdateRange( q0 * 4, n * 4 );
+		this.frameAttr.needsUpdate = true;
+		this.plowAttr.addUpdateRange( q0, n );
+		this.plowAttr.needsUpdate = true;
 		this.firstDirty = - 1;
 		this.dirtyCount = 0;
 
@@ -221,6 +251,7 @@ export class TyreTracks {
 			pressed: float( 1 ).sub( smoothstep( TYRE - 0.16, TYRE + 0.03, au ) ),
 			depth: DEPTH,
 			land: terrain.decal(),
+			grain,
 			opacity: float( 1 ).sub( smoothstep( 0.86, 1.0, abs( u ) ) ).mul( fade ),
 		} );
 

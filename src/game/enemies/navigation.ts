@@ -55,26 +55,68 @@ export class CitadelNav {
   private readonly grid: ColliderGrid
   /** per gate waypoint (gate * 2 + side, 0 its -out side) and per yard */
   private readonly fields = new Map<number, Field>()
-  private readonly heap: Heap
 
-  constructor(plan: CitadelPlan, radius: number) {
+  constructor(plan: CitadelPlan, radius: number, sharedGrid?: ColliderGrid) {
     this.plan = plan
     const pad = 16
     const b = plan.bounds
     this.x0 = b.x0 - pad
     this.z0 = b.z0 - pad
-    this.nx = Math.ceil((b.x1 + pad - this.x0) / CELL)
-    this.nz = Math.ceil((b.z1 + pad - this.z0) / CELL)
-    this.open = new Uint8Array(this.nx * this.nz)
-    let largest = 0
-    const grid = this.grid = new ColliderGrid(plan.segments, plan.circles, 8)
-    const contact: Contact = { nx: 0, nz: 0, depth: 0 }
-    const p = { x: 0, z: 0 }
-    for (let j = 0; j < this.nz; j++) {
-      for (let i = 0; i < this.nx; i++) {
-        p.x = this.x0 + (i + 0.5) * CELL
-        p.z = this.z0 + (j + 0.5) * CELL
-        this.open[j * this.nx + i] = grid.pushOut(p, radius + MARGIN, contact) ? 0 : 1
+    const nx = this.nx = Math.ceil((b.x1 + pad - this.x0) / CELL)
+    const nz = this.nz = Math.ceil((b.z1 + pad - this.z0) / CELL)
+    const open = this.open = new Uint8Array(nx * nz).fill(1)
+    this.grid = sharedGrid ?? new ColliderGrid(plan.segments, plan.circles, 8)
+    // Rasterize each collider into only the grid cells overlapping its expanded AABB.
+    const infl = radius + MARGIN
+    const invCell = 1 / CELL
+    const x0 = this.x0, z0 = this.z0
+    const segments = plan.segments
+    for (let si = 0; si < segments.length; si++) {
+      const s = segments[si]
+      const min = s.r + infl
+      const min2 = min * min
+      const ax = s.ax, az = s.az, bx = s.bx, bz = s.bz
+      const ex = bx - ax, ez = bz - az
+      const len2 = ex * ex + ez * ez
+      const invLen2 = len2 > 0 ? 1 / len2 : 0
+      const i0 = Math.max(0, Math.floor(((ax < bx ? ax : bx) - min - x0) * invCell))
+      const i1 = Math.min(nx - 1, Math.floor(((ax > bx ? ax : bx) + min - x0) * invCell))
+      const j0 = Math.max(0, Math.floor(((az < bz ? az : bz) - min - z0) * invCell))
+      const j1 = Math.min(nz - 1, Math.floor(((az > bz ? az : bz) + min - z0) * invCell))
+      for (let j = j0; j <= j1; j++) {
+        const pz = z0 + (j + 0.5) * CELL
+        const row = j * nx
+        for (let i = i0; i <= i1; i++) {
+          if (!open[row + i]) continue
+          const px = x0 + (i + 0.5) * CELL
+          let t = len2 > 0 ? ((px - ax) * ex + (pz - az) * ez) * invLen2 : 0
+          if (t < 0) t = 0
+          else if (t > 1) t = 1
+          const dx = px - (ax + ex * t), dz = pz - (az + ez * t)
+          if (dx * dx + dz * dz < min2) open[row + i] = 0
+        }
+      }
+    }
+    const circles = plan.circles
+    for (let ci = 0; ci < circles.length; ci++) {
+      const c = circles[ci]
+      if (c.r <= 0) continue
+      const min = c.r + infl
+      const min2 = min * min
+      const cx = c.x, cz = c.z
+      const i0 = Math.max(0, Math.floor((cx - min - x0) * invCell))
+      const i1 = Math.min(nx - 1, Math.floor((cx + min - x0) * invCell))
+      const j0 = Math.max(0, Math.floor((cz - min - z0) * invCell))
+      const j1 = Math.min(nz - 1, Math.floor((cz + min - z0) * invCell))
+      for (let j = j0; j <= j1; j++) {
+        const dz = z0 + (j + 0.5) * CELL - cz
+        const dz2 = dz * dz
+        const row = j * nx
+        for (let i = i0; i <= i1; i++) {
+          if (!open[row + i]) continue
+          const dx = x0 + (i + 0.5) * CELL - cx
+          if (dx * dx + dz2 < min2) open[row + i] = 0
+        }
       }
     }
     // each field's window: the districts it serves
@@ -85,13 +127,12 @@ export class CitadelNav {
       windows.set(gi * 2 + 1, w)
     })
     plan.sectors.forEach((s, k) => windows.set(YARD_FIELD + k, this.window([k], s.yard.at)))
-    for (const w of windows.values()) largest = Math.max(largest, w.nx * w.nz)
-    this.heap = new Heap(largest * 8)
+    const queue = new DialQueue()
     plan.gates.forEach((g, gi) => {
-      this.field(gi * 2, g.inside, windows.get(gi * 2)!)
-      this.field(gi * 2 + 1, g.outside, windows.get(gi * 2 + 1)!)
+      this.field(gi * 2, g.inside, windows.get(gi * 2)!, queue)
+      this.field(gi * 2 + 1, g.outside, windows.get(gi * 2 + 1)!, queue)
     })
-    plan.sectors.forEach((s, k) => this.field(YARD_FIELD + k, s.yard.at, windows.get(YARD_FIELD + k)!))
+    plan.sectors.forEach((s, k) => this.field(YARD_FIELD + k, s.yard.at, windows.get(YARD_FIELD + k)!, queue))
   }
 
   /** The grid window holding districts `sectors` (outside the citadel: round `near`), with the margin. */
@@ -268,84 +309,72 @@ export class CitadelNav {
     return best
   }
 
-  /** The distance field to `goal` over window `w` (Dijkstra over its open cells, eight ways, no corner cutting). */
-  private field(key: number, goal: readonly [number, number], w: Omit<Field, 'd'>): void {
+  /** The distance field to `goal` over window `w` (Dial's 16-bucket Dijkstra over open cells, eight ways, no corner cutting). */
+  private field(key: number, goal: readonly [number, number], w: Omit<Field, 'd'>, queue: DialQueue): void {
     const f: Field = { ...w, d: new Uint16Array(w.nx * w.nz).fill(FAR) }
     this.fields.set(key, f)
     const gi = Math.floor((goal[0] - this.x0) / CELL) - w.i0, gj = Math.floor((goal[1] - this.z0) / CELL) - w.j0
     if (gi < 0 || gj < 0 || gi >= w.nx || gj >= w.nz) return
-    const heap = this.heap
-    heap.size = 0
+    queue.reset()
     const start = gj * w.nx + gi
     f.d[start] = 0
-    heap.push(start, 0)
-    const nx = w.nx, nz = w.nz, open = this.open, gnx = this.nx, d = f.d
-    // the grid cell of window cell (i, j)
+    queue.push(start, 0)
+    const nx = w.nx, nz = w.nz, nx1 = nx - 1, nz1 = nz - 1
+    const open = this.open, gnx = this.nx, d = f.d
     const o = w.j0 * gnx + w.i0
-    while (heap.size) {
-      const c = heap.pop()
+    const buckets = queue.buckets, sizes = queue.sizes
+    let cur = 0
+    while (queue.total > 0) {
+      let b = cur & 15
+      while (sizes[b] === 0) { cur++; b = cur & 15 }
+      const c = buckets[b][--sizes[b]]
+      queue.total--
       // a stale entry: the cell was reached shorter since
-      if (heap.key > d[c]) continue
-      const i = c % nx, j = Math.floor(c / nx)
-      const base = d[c]
-      for (let dj = -1; dj <= 1; dj++) {
-        for (let di = -1; di <= 1; di++) {
-          if (!di && !dj) continue
-          const ii = i + di, jj = j + dj
-          if (ii < 0 || jj < 0 || ii >= nx || jj >= nz) continue
-          if (!open[o + jj * gnx + ii]) continue
-          if (di && dj && (!open[o + j * gnx + ii] || !open[o + jj * gnx + i])) continue
-          const n = jj * nx + ii
-          const v = base + (di && dj ? 14 : 10)
-          if (v < d[n]) { d[n] = v; heap.push(n, v) }
-        }
-      }
+      if (cur > d[c]) continue
+      const j = (c / nx) | 0
+      const i = c - j * nx
+      const g = o + j * gnx + i
+      const v10 = cur + 10
+      const v14 = cur + 14
+      const oL = i > 0 ? open[g - 1] : 0
+      const oR = i < nx1 ? open[g + 1] : 0
+      const oU = j > 0 ? open[g - gnx] : 0
+      const oD = j < nz1 ? open[g + gnx] : 0
+      if (oL) { const n = c - 1; if (v10 < d[n]) { d[n] = v10; queue.push(n, v10) } }
+      if (oR) { const n = c + 1; if (v10 < d[n]) { d[n] = v10; queue.push(n, v10) } }
+      if (oU) { const n = c - nx; if (v10 < d[n]) { d[n] = v10; queue.push(n, v10) } }
+      if (oD) { const n = c + nx; if (v10 < d[n]) { d[n] = v10; queue.push(n, v10) } }
+      if (oL && oU && open[g - gnx - 1]) { const n = c - nx - 1; if (v14 < d[n]) { d[n] = v14; queue.push(n, v14) } }
+      if (oR && oU && open[g - gnx + 1]) { const n = c - nx + 1; if (v14 < d[n]) { d[n] = v14; queue.push(n, v14) } }
+      if (oL && oD && open[g + gnx - 1]) { const n = c + nx - 1; if (v14 < d[n]) { d[n] = v14; queue.push(n, v14) } }
+      if (oR && oD && open[g + gnx + 1]) { const n = c + nx + 1; if (v14 < d[n]) { d[n] = v14; queue.push(n, v14) } }
     }
   }
 }
 
-/** A binary min-heap of cells keyed by distance; `key` is the last popped cell's (stale entries are left in and skipped). */
-class Heap {
-  private readonly cells: Int32Array
-  private readonly keys: Uint16Array
-  size = 0
-  key = 0
+/** 16-bucket circular queue for edge weights 10 and 14 (Dial's algorithm: O(1) push and pop). */
+class DialQueue {
+  readonly buckets: Int32Array[] = Array.from({ length: 16 }, () => new Int32Array(2048))
+  readonly sizes = new Int32Array(16)
+  total = 0
 
-  constructor(capacity: number) {
-    this.cells = new Int32Array(capacity)
-    this.keys = new Uint16Array(capacity)
+  reset(): void {
+    this.sizes.fill(0)
+    this.total = 0
   }
 
-  push(c: number, k: number): void {
-    let i = this.size++
-    while (i > 0) {
-      const p = (i - 1) >> 1
-      if (this.keys[p] <= k) break
-      this.cells[i] = this.cells[p]
-      this.keys[i] = this.keys[p]
-      i = p
+  push(c: number, dist: number): void {
+    const b = dist & 15
+    const s = this.sizes[b]
+    let arr = this.buckets[b]
+    if (s === arr.length) {
+      const next = new Int32Array(arr.length * 2)
+      next.set(arr)
+      this.buckets[b] = arr = next
     }
-    this.cells[i] = c
-    this.keys[i] = k
-  }
-
-  pop(): number {
-    const top = this.cells[0]
-    this.key = this.keys[0]
-    const c = this.cells[--this.size], k = this.keys[this.size]
-    let i = 0
-    for (;;) {
-      let m = i * 2 + 1
-      if (m >= this.size) break
-      if (m + 1 < this.size && this.keys[m + 1] < this.keys[m]) m++
-      if (this.keys[m] >= k) break
-      this.cells[i] = this.cells[m]
-      this.keys[i] = this.keys[m]
-      i = m
-    }
-    this.cells[i] = c
-    this.keys[i] = k
-    return top
+    arr[s] = c
+    this.sizes[b] = s + 1
+    this.total++
   }
 }
 

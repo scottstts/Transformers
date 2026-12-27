@@ -1,4 +1,4 @@
-import { PerspectiveCamera, Raycaster, Vector3, type Object3D } from 'three/webgpu'
+import { Box3, PerspectiveCamera, Raycaster, Vector3, type InstancedMesh, type Intersection, type Mesh, type Object3D } from 'three/webgpu'
 import type { MotionState } from './types'
 import { clamp, damp, easedRange, lerp, wrap } from './math'
 import type { CameraProfile } from '../content/transformer/character'
@@ -39,6 +39,11 @@ const GROUND_CLEARANCE = 0.55
  */
 const ALTITUDE_RISE = 0.45
 const ALTITUDE_PULL = 0.55
+/** Spatial bin size (m) for static camera-obstacle meshes (citadel chunks are 32 m). */
+const OBSTACLE_CELL = 40
+const OBSTACLE_KEY_BIAS = 32768
+const OBSTACLE_KEY_STRIDE = 65536
+const _box = new Box3()
 
 export class FollowCamera {
   private readonly camera: PerspectiveCamera
@@ -58,7 +63,14 @@ export class FollowCamera {
   private altitude = 0
   private clearRadius: number
   private recovering = false
-  private obstacles: Object3D[] = []
+  private obstacleCount = 0
+  private staticObstacles: Object3D[] = []
+  private alwaysObstacles: Object3D[] = []
+  private obstacleBins = new Map<number, number[]>()
+  private seenStamp = new Int32Array(0)
+  private rayStamp = 0
+  private readonly candidates: Object3D[] = []
+  private readonly hits: Intersection[] = []
   private readonly raycaster = new Raycaster()
   private readonly viewDirection = new Vector3()
   private readonly target = new Vector3()
@@ -137,7 +149,45 @@ export class FollowCamera {
 
   /** Static world geometry that can block the normal follow view. */
   setObstacles(obstacles: readonly Object3D[]): void {
-    this.obstacles = [...obstacles]
+    this.obstacleCount = obstacles.length
+    this.staticObstacles = []
+    this.alwaysObstacles = []
+    this.obstacleBins = new Map()
+    const invCell = 1 / OBSTACLE_CELL
+    for (let k = 0; k < obstacles.length; k++) {
+      const obj = obstacles[k]
+      const mesh = obj as Mesh
+      if (!mesh.isMesh || (obj as InstancedMesh).isInstancedMesh || !mesh.geometry) {
+        this.alwaysObstacles.push(obj)
+        continue
+      }
+      if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox()
+      const bb = mesh.geometry.boundingBox
+      if (!bb || bb.isEmpty()) {
+        this.alwaysObstacles.push(obj)
+        continue
+      }
+      mesh.updateWorldMatrix(true, false)
+      _box.copy(bb).applyMatrix4(mesh.matrixWorld)
+      if (!Number.isFinite(_box.min.x) || !Number.isFinite(_box.max.x) || !Number.isFinite(_box.min.z) || !Number.isFinite(_box.max.z)) {
+        this.alwaysObstacles.push(obj)
+        continue
+      }
+      const id = this.staticObstacles.length
+      this.staticObstacles.push(obj)
+      const i0 = Math.floor(_box.min.x * invCell), i1 = Math.floor(_box.max.x * invCell)
+      const j0 = Math.floor(_box.min.z * invCell), j1 = Math.floor(_box.max.z * invCell)
+      for (let j = j0; j <= j1; j++) {
+        for (let i = i0; i <= i1; i++) {
+          const key = (i + OBSTACLE_KEY_BIAS) * OBSTACLE_KEY_STRIDE + (j + OBSTACLE_KEY_BIAS)
+          let bin = this.obstacleBins.get(key)
+          if (!bin) { bin = []; this.obstacleBins.set(key, bin) }
+          bin.push(id)
+        }
+      }
+    }
+    this.seenStamp = new Int32Array(this.staticObstacles.length)
+    this.rayStamp = 0
   }
 
   /**
@@ -235,7 +285,7 @@ export class FollowCamera {
       this.target.y + Math.sin(pitch) * this.radius - sink,
       this.target.z + Math.cos(this.yaw) * Math.cos(pitch) * this.radius,
     )
-    if (this.cinematic || !this.obstacles.length) {
+    if (this.cinematic || !this.obstacleCount) {
       this.clearRadius = this.radius
       this.recovering = false
     } else {
@@ -272,7 +322,7 @@ export class FollowCamera {
 
   /** Keep a camera reaction from pushing the final view into a nearby wall. */
   clearObstruction(): void {
-    if (this.cinematic || !this.obstacles.length || this.camera.position.distanceToSquared(this.placedPosition) < 1e-8) return
+    if (this.cinematic || !this.obstacleCount || this.camera.position.distanceToSquared(this.placedPosition) < 1e-8) return
     const distance = this.camera.position.distanceTo(this.target)
     if (distance <= 0) return
     const safe = this.unobstructedDistance(this.camera.position)
@@ -281,11 +331,42 @@ export class FollowCamera {
 
   private unobstructedDistance(position: Vector3): number {
     const distance = this.viewDirection.subVectors(position, this.target).length()
-    if (!this.obstacles.length || distance <= 0) return distance
+    if (!this.obstacleCount || distance <= 0) return distance
+    const candidates = this.candidates
+    candidates.length = 0
+    for (let i = 0; i < this.alwaysObstacles.length; i++) candidates.push(this.alwaysObstacles[i])
+    if (this.staticObstacles.length > 0) {
+      const invCell = 1 / OBSTACLE_CELL
+      const minX = this.target.x < position.x ? this.target.x : position.x
+      const maxX = this.target.x > position.x ? this.target.x : position.x
+      const minZ = this.target.z < position.z ? this.target.z : position.z
+      const maxZ = this.target.z > position.z ? this.target.z : position.z
+      const i0 = Math.floor(minX * invCell), i1 = Math.floor(maxX * invCell)
+      const j0 = Math.floor(minZ * invCell), j1 = Math.floor(maxZ * invCell)
+      const stamp = ++this.rayStamp
+      const seen = this.seenStamp
+      const bins = this.obstacleBins
+      const statics = this.staticObstacles
+      for (let j = j0; j <= j1; j++) {
+        for (let i = i0; i <= i1; i++) {
+          const bin = bins.get((i + OBSTACLE_KEY_BIAS) * OBSTACLE_KEY_STRIDE + (j + OBSTACLE_KEY_BIAS))
+          if (!bin) continue
+          for (let b = 0; b < bin.length; b++) {
+            const id = bin[b]
+            if (seen[id] !== stamp) {
+              seen[id] = stamp
+              candidates.push(statics[id])
+            }
+          }
+        }
+      }
+    }
+    if (!candidates.length) return distance
     this.raycaster.set(this.target, this.viewDirection.multiplyScalar(1 / distance))
     this.raycaster.near = 0.01
     this.raycaster.far = distance
-    const hit = this.raycaster.intersectObjects(this.obstacles, false)[0]
+    this.hits.length = 0
+    const hit = this.raycaster.intersectObjects(candidates, false, this.hits)[0]
     return hit ? Math.max(0, hit.distance - CAMERA_CLEARANCE) : distance
   }
 

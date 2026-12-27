@@ -62,7 +62,8 @@ export class HordeRenderer {
   private readonly previousRows: StorageBufferAttribute
   private readonly previousState: StorageBufferAttribute
   private readonly previousSlots: StorageBufferAttribute
-  private readonly previousInstances: Array<HordeInstance | null>
+  private prevSlotMap = new Map<HordeInstance, number>()
+  private nextSlotMap = new Map<HordeInstance, number>()
   private previousCount = 0
   private readonly state: StorageBufferAttribute
   private readonly tiers: Array<{ meshes: Mesh[]; geometries: InstancedBufferGeometry[] }> = []
@@ -78,7 +79,6 @@ export class HordeRenderer {
     this.previousRows = new StorageBufferAttribute(new Float32Array(this.capacity * this.bones * 12), 4)
     this.previousState = new StorageBufferAttribute(new Float32Array(this.capacity * 4), 4)
     this.previousSlots = new StorageBufferAttribute(new Int32Array(this.capacity).fill(-1), 1)
-    this.previousInstances = new Array<HordeInstance | null>(this.capacity).fill(null)
     this.state = new StorageBufferAttribute(new Float32Array(this.capacity * 4), 4)
     const nodes = hordeNodes({ rows: this.rows, state: this.state, bones: this.bones, previousRows: this.previousRows, previousState: this.previousState, previousSlots: this.previousSlots })
     const materials = (options.materials ?? createSoldierMaterials)(nodes)
@@ -125,6 +125,7 @@ export class HordeRenderer {
    */
   draw(list: readonly HordeInstance[], visible = list.length): void {
     const n = Math.min(list.length, this.capacity)
+    if (n === 0 && this.previousCount === 0) return
     const shown = Math.min(visible, n)
     const rows = this.rows.array as Float32Array
     const state = this.state.array as Float32Array
@@ -132,34 +133,48 @@ export class HordeRenderer {
     const stride = this.bones * 12
     // The horde is sorted and changes LOD every frame: preserve identity,
     // rather than reading whichever body occupied the current slot before.
-    ;(this.previousRows.array as Float32Array).set(rows)
-    ;(this.previousState.array as Float32Array).set(state)
-    if (this.previousCount > 0) {
+    const prevCount = this.previousCount
+    if (prevCount > 0) {
+      const prevRowsLen = prevCount * stride
+      const prevStateLen = prevCount * 4
+      ;(this.previousRows.array as Float32Array).set(rows.subarray(0, prevRowsLen))
+      ;(this.previousState.array as Float32Array).set(state.subarray(0, prevStateLen))
       this.previousRows.clearUpdateRanges()
-      this.previousRows.addUpdateRange(0, this.previousCount * stride)
+      this.previousRows.addUpdateRange(0, prevRowsLen)
       this.previousRows.needsUpdate = true
+      this.previousState.clearUpdateRanges()
+      this.previousState.addUpdateRange(0, prevStateLen)
       this.previousState.needsUpdate = true
     }
+    const prevMap = this.prevSlotMap
+    const nextMap = this.nextSlotMap
+    nextMap.clear()
     const counts = this.counts
     counts[0] = counts[1] = counts[2] = 0
     let near = 0
     let far = 0
+    const lod0 = this.lodDistance[0], lod1 = this.lodDistance[1]
     for (let i = 0; i < n; i++) {
       const s = list[i]
-      previousSlots[i] = this.previousInstances.indexOf(s)
+      const prev = prevMap.get(s)
+      previousSlots[i] = prev === undefined ? -1 : prev
+      nextMap.set(s, i)
       rows.set(s.rows, i * stride)
-      state[i * 4] = s.heat
-      state[i * 4 + 1] = s.dissolve
-      state[i * 4 + 2] = s.lights
-      state[i * 4 + 3] = s.blade
+      const o = i * 4
+      state[o] = s.heat
+      state[o + 1] = s.dissolve
+      state[o + 2] = s.lights
+      state[o + 3] = s.blade
       if (i < shown) {
         // the list is sorted, so the caps keep each tier one consecutive run
-        counts[s.distance < this.lodDistance[0] && counts[0] < LOD_CAP[0] ? 0 : s.distance < this.lodDistance[1] && counts[1] < LOD_CAP[1] ? 1 : 2]++
+        counts[s.distance < lod0 && counts[0] < LOD_CAP[0] ? 0 : s.distance < lod1 && counts[1] < LOD_CAP[1] ? 1 : 2]++
         if (s.distance < NEAR_SHADOW && near === i && near < NEAR_SHADOW_CAP) near = i + 1
       }
       if (s.distance < SHADOW_FAR) far = i + 1
     }
     if (n > 0) {
+      this.previousSlots.clearUpdateRanges()
+      this.previousSlots.addUpdateRange(0, n)
       this.previousSlots.needsUpdate = true
       this.rows.clearUpdateRanges()
       this.rows.addUpdateRange(0, n * stride)
@@ -168,7 +183,9 @@ export class HordeRenderer {
       this.state.addUpdateRange(0, n * 4)
       this.state.needsUpdate = true
     }
-    for (let i = 0; i < this.capacity; i++) this.previousInstances[i] = i < n ? list[i] : null
+    prevMap.clear()
+    this.prevSlotMap = nextMap
+    this.nextSlotMap = prevMap
     this.previousCount = n
     // tiers are consecutive runs: the list is sorted by distance and the tiers are distance bands
     let base = 0

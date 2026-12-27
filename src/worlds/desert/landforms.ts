@@ -101,12 +101,19 @@ export function duneHeight(x: number, z: number, r: number): number {
 function ringGrid(): { pos: Float32Array, normal: Float32Array } {
   const cols = SEGMENTS, rows = ROWS + 1
   const pos = new Float32Array(cols * rows * 3)
+  const cosA = new Float64Array(cols)
+  const sinA = new Float64Array(cols)
+  for (let i = 0; i < cols; i++) {
+    const a = (i / SEGMENTS) * Math.PI * 2
+    cosA[i] = Math.cos(a)
+    sinA[i] = Math.sin(a)
+  }
   for (let j = 0; j < rows; j++) {
     const r = INNER + (OUTER - INNER) * (j / ROWS) ** 1.35
+    const rowOff = j * cols * 3
     for (let i = 0; i < cols; i++) {
-      const a = (i / SEGMENTS) * Math.PI * 2
-      const x = Math.cos(a) * r, z = Math.sin(a) * r
-      const k = (j * cols + i) * 3
+      const x = cosA[i] * r, z = sinA[i] * r
+      const k = rowOff + i * 3
       pos[k] = x
       pos[k + 1] = BASE + duneHeight(x, z, r)
       pos[k + 2] = z
@@ -115,41 +122,32 @@ function ringGrid(): { pos: Float32Array, normal: Float32Array } {
   // normals from the grid's neighbours: continuous across the sectors' seams
   const normal = new Float32Array(pos.length)
   for (let j = 0; j < rows; j++) {
-    const j0 = Math.max(0, j - 1), j1 = Math.min(rows - 1, j + 1)
+    const j0 = j > 0 ? j - 1 : 0, j1 = j < rows - 1 ? j + 1 : rows - 1
+    const rowOff = j * cols
+    const r0Off = j0 * cols, r1Off = j1 * cols
     for (let i = 0; i < cols; i++) {
-      const i0 = (i + cols - 1) % cols, i1 = (i + 1) % cols
-      const a0 = (j * cols + i0) * 3, a1 = (j * cols + i1) * 3
-      const r0 = (j0 * cols + i) * 3, r1 = (j1 * cols + i) * 3
+      const i0 = i === 0 ? cols - 1 : i - 1
+      const i1 = i === cols - 1 ? 0 : i + 1
+      const a0 = (rowOff + i0) * 3, a1 = (rowOff + i1) * 3
+      const r0 = (r0Off + i) * 3, r1 = (r1Off + i) * 3
       const tx = pos[a1] - pos[a0], ty = pos[a1 + 1] - pos[a0 + 1], tz = pos[a1 + 2] - pos[a0 + 2]
       const sx = pos[r1] - pos[r0], sy = pos[r1 + 1] - pos[r0 + 1], sz = pos[r1 + 2] - pos[r0 + 2]
       // round the ring × outward points up
       let nx = ty * sz - tz * sy, ny = tz * sx - tx * sz, nz = tx * sy - ty * sx
       if (ny < 0) { nx = -nx; ny = -ny; nz = -nz }
-      const l = Math.hypot(nx, ny, nz)
-      const k = (j * cols + i) * 3
-      normal[k] = nx / l
-      normal[k + 1] = ny / l
-      normal[k + 2] = nz / l
+      const invL = 1 / Math.sqrt(nx * nx + ny * ny + nz * nz)
+      const k = (rowOff + i) * 3
+      normal[k] = nx * invL
+      normal[k + 1] = ny * invL
+      normal[k + 2] = nz * invL
     }
   }
   return { pos, normal }
 }
 
-function sectorGeometry(grid: { pos: Float32Array, normal: Float32Array }, sector: number): BufferGeometry {
+function sharedSectorIndex(): Uint16BufferAttribute {
   const per = SEGMENTS / SECTORS
   const row = per + 1
-  const pos = new Float32Array(row * (ROWS + 1) * 3)
-  const normal = new Float32Array(pos.length)
-  for (let j = 0; j <= ROWS; j++) {
-    for (let i = 0; i <= per; i++) {
-      const src = (j * SEGMENTS + ((sector * per + i) % SEGMENTS)) * 3
-      const dst = (j * row + i) * 3
-      for (let c = 0; c < 3; c++) {
-        pos[dst + c] = grid.pos[src + c]
-        normal[dst + c] = grid.normal[src + c]
-      }
-    }
-  }
   const idx = new Uint16Array(ROWS * per * 6)
   let n = 0
   for (let j = 0; j < ROWS; j++) {
@@ -160,10 +158,31 @@ function sectorGeometry(grid: { pos: Float32Array, normal: Float32Array }, secto
       idx[n++] = b; idx[n++] = d; idx[n++] = c
     }
   }
+  return new Uint16BufferAttribute(idx, 1)
+}
+
+function sectorGeometry(grid: { pos: Float32Array, normal: Float32Array }, sector: number, index: Uint16BufferAttribute): BufferGeometry {
+  const per = SEGMENTS / SECTORS
+  const row = per + 1
+  const pos = new Float32Array(row * (ROWS + 1) * 3)
+  const normal = new Float32Array(pos.length)
+  const gPos = grid.pos, gNorm = grid.normal
+  const baseCol = sector * per
+  for (let j = 0; j <= ROWS; j++) {
+    const srcRow = j * SEGMENTS
+    const dstRow = j * row
+    for (let i = 0; i <= per; i++) {
+      const col = baseCol + i
+      const src = (srcRow + (col < SEGMENTS ? col : col - SEGMENTS)) * 3
+      const dst = (dstRow + i) * 3
+      pos[dst] = gPos[src]; pos[dst + 1] = gPos[src + 1]; pos[dst + 2] = gPos[src + 2]
+      normal[dst] = gNorm[src]; normal[dst + 1] = gNorm[src + 1]; normal[dst + 2] = gNorm[src + 2]
+    }
+  }
   const g = new BufferGeometry()
   g.setAttribute('position', new Float32BufferAttribute(pos, 3))
   g.setAttribute('normal', new Float32BufferAttribute(normal, 3))
-  g.setIndex(new Uint16BufferAttribute(idx, 1))
+  g.setIndex(index)
   g.computeBoundingSphere()
   return g
 }
@@ -193,6 +212,7 @@ export function buildLandforms(): Group {
   const group = new Group()
   const material = landformMaterial()
   const grid = ringGrid()
-  for (let s = 0; s < SECTORS; s++) group.add(new Mesh(sectorGeometry(grid, s), material))
+  const index = sharedSectorIndex()
+  for (let s = 0; s < SECTORS; s++) group.add(new Mesh(sectorGeometry(grid, s, index), material))
   return group
 }

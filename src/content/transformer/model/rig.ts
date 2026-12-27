@@ -136,6 +136,14 @@ export class RobotRig {
   readonly local: LocalPose[]
   /** joint-frame world matrices (authoring frame, before the ground lift) */
   readonly world: Matrix4[]
+  /** pre-resolved bone indices for hot-path posing */
+  private readonly bones: {
+    pelvis: number; spine: number; chest: number; neck: number; head: number
+    hipL: number; hipR: number
+    upperarm: Record<'L' | 'R', number>; forearm: Record<'L' | 'R', number>
+    hip: Record<'L' | 'R', number>; thigh: Record<'L' | 'R', number>; shin: Record<'L' | 'R', number>; foot: Record<'L' | 'R', number>
+    fingers: Record<'L' | 'R', Int32Array>
+  }
 
   constructor(bones: RigBone[], stand: Record<string, number[]>, dims: RigDims) {
     this.dims = dims
@@ -150,8 +158,25 @@ export class RobotRig {
     this.local = bones.map(() => ({ t: new Vector3(), q: new Quaternion() }))
     this.world = bones.map(() => new Matrix4())
     this.hand = this.layout()
+    const fingerIds = (side: 'L' | 'R'): Int32Array => {
+      const out = new Int32Array(FINGERS.length * 3)
+      let n = 0
+      for (const f of FINGERS) for (let k = 1; k <= 3; k++) out[n++] = this.index[`${f}${k}.${side}`]
+      return out
+    }
+    this.bones = {
+      pelvis: this.index.pelvis, spine: this.index.spine, chest: this.index.chest, neck: this.index.neck, head: this.index.head,
+      hipL: this.index['hip.L'], hipR: this.index['hip.R'],
+      upperarm: { L: this.index['upperarm.L'], R: this.index['upperarm.R'] },
+      forearm: { L: this.index['forearm.L'], R: this.index['forearm.R'] },
+      hip: { L: this.index['hip.L'], R: this.index['hip.R'] },
+      thigh: { L: this.index['thigh.L'], R: this.index['thigh.R'] },
+      shin: { L: this.index['shin.L'], R: this.index['shin.R'] },
+      foot: { L: this.index['foot.L'], R: this.index['foot.R'] },
+      fingers: { L: fingerIds('L'), R: fingerIds('R') },
+    }
     // the stand's arms may hang swung a little forward or back (the Roadster's 4 degrees back): the gait swings them from there
-    for (const side of ['L', 'R'] as const) this.armPitch[side] = _euler.setFromQuaternion(this.stand[this.index[`upperarm.${side}`]].q, 'ZYX').x * 180 / Math.PI
+    for (const [side] of SIDES) this.armPitch[side] = _euler.setFromQuaternion(this.stand[this.bones.upperarm[side]].q, 'ZYX').x * 180 / Math.PI
   }
 
   /** each upper arm's pitch in the stand (deg, about X before its abduction) */
@@ -205,13 +230,12 @@ export class RobotRig {
   poseLive(g: GaitPose, overlay: RigOverlay | null = null): void {
     const d = this.dims
     const S = this.stand
+    const L = this.local
     for (let i = 0; i < this.names.length; i++) {
-      this.local[i].t.copy(S[i].t)
-      this.local[i].q.copy(S[i].q)
+      L[i].t.copy(S[i].t)
+      L[i].q.copy(S[i].q)
     }
-    const set = (name: string, q: Quaternion): void => { this.local[this.index[name]].q.copy(q) }
-    // torso channels act on top of the stand (a racer's stand leans its spine, levels its head)
-    const onStand = (name: string, q: Quaternion): void => { const i = this.index[name]; this.local[i].q.copy(S[i].q).multiply(q) }
+    const B = this.bones
     const tmp = _q0
 
     // pelvis: the stance crouch plus the gait's bob, sway, lean, roll and yaw
@@ -221,25 +245,28 @@ export class RobotRig {
       .multiply(_m0.makeRotationY(deg(g.roll)))
       .multiply(_m0.makeRotationZ(deg(g.yaw ?? 0)))
 
+    // torso channels act on top of the stand (a racer's stand leans its spine, levels its head)
     const torsoRoll = g.torsoRoll ?? 0
-    onStand('spine', eulerXYZ(g.lean * 0.4 + g.breath, torsoRoll * 0.6, g.twist, tmp))
-    onStand('chest', eulerXYZ(g.lean * 0.3 - g.breath, torsoRoll * 0.4, g.twist * 0.6, tmp))
-    onStand('neck', eulerXYZ(-g.lean * 0.4, 0, g.headYaw * 0.4, tmp))
-    onStand('head', eulerXYZ(g.headPitch, g.headRoll ?? 0, g.headYaw * 0.6, tmp))
+    L[B.spine].q.copy(S[B.spine].q).multiply(eulerXYZ(g.lean * 0.4 + g.breath, torsoRoll * 0.6, g.twist, tmp))
+    L[B.chest].q.copy(S[B.chest].q).multiply(eulerXYZ(g.lean * 0.3 - g.breath, torsoRoll * 0.4, g.twist * 0.6, tmp))
+    L[B.neck].q.copy(S[B.neck].q).multiply(eulerXYZ(-g.lean * 0.4, 0, g.headYaw * 0.4, tmp))
+    L[B.head].q.copy(S[B.head].q).multiply(eulerXYZ(g.headPitch, g.headRoll ?? 0, g.headYaw * 0.6, tmp))
     const curl = g.curl / GAIT_REST_CURL
     const abduct = d.armAbduct * (g.abduct ?? 1)
-    for (const [side, s] of [['L', 1], ['R', -1]] as const) {
-      set(`upperarm.${side}`, eulerXYZ(g.arms[side] + this.armPitch[side], -s * abduct, 0, tmp))
+    const handStand = this.hand.stand
+    for (let si = 0; si < 2; si++) {
+      const side = SIDES[si][0], s = SIDES[si][1]
+      const upper = B.upperarm[side]
+      L[upper].q.copy(eulerXYZ(g.arms[side] + this.armPitch[side], -s * abduct, 0, tmp))
       // twist about the arm's own axis first (it hangs along -Z): the elbow's hinge turns inward
       const twist = g.armTwist?.[side] ?? 0
-      if (twist) this.local[this.index[`upperarm.${side}`]].q.multiply(_q1.setFromAxisAngle(Z_AXIS, -s * deg(twist)))
+      if (twist) L[upper].q.multiply(_q1.setFromAxisAngle(Z_AXIS, -s * deg(twist)))
       // the elbow flexes on top of the stand forearm's own turn about its axis
-      set(`forearm.${side}`, eulerXYZ(-d.elbowBend + g.elbow[side], 0, 0, tmp).multiply(this.hand.turn[side]))
-      for (const f of FINGERS) {
-        for (let k = 0; k < 3; k++) {
-          const i = this.index[`${f}${k + 1}.${side}`]
-          this.fingerFlex(side, this.hand.stand[i] * curl, this.local[i].q)
-        }
+      L[B.forearm[side]].q.copy(eulerXYZ(-d.elbowBend + g.elbow[side], 0, 0, tmp).multiply(this.hand.turn[side]))
+      const fingers = B.fingers[side]
+      for (let fi = 0; fi < fingers.length; fi++) {
+        const idx = fingers[fi]
+        this.fingerFlex(side, handStand[idx] * curl, L[idx].q)
       }
     }
     const weight = overlay?.weight ?? 0
@@ -263,14 +290,14 @@ export class RobotRig {
   }
 
   /** A hip joint placed by the pelvis frame's translation and the stand's pelvis rotation only. */
-  private neutralHip(name: string, root: Matrix4, pelvisQ: Quaternion, out: Vector3): Vector3 {
-    const i = this.index[name]
+  private neutralHip(i: number, root: Matrix4, pelvisQ: Quaternion, out: Vector3): Vector3 {
     return out.copy(this.local[i].t).add(this.offset[i]).applyQuaternion(pelvisQ).add(_v0.setFromMatrixPosition(root))
   }
 
   private solve(root: Matrix4, legs: Record<'R' | 'L', GaitLeg>, track: number, poleUp: number, minKnee: number, reachWeight: number,
     g: GaitPose): void {
     const d = this.dims
+    const B = this.bones
     this.forward(root)
     const stanceX = (d.stanceX ?? d.hipX) * track
     const footF = d.footF ?? d.robotF
@@ -278,40 +305,42 @@ export class RobotRig {
       // Keep the requested foot stations, not a clamped, skating ankle. A long
       // step lowers the pelvis just enough to leave a soft knee at extension.
       const reachSq = d.thigh * d.thigh + d.shin * d.shin + 2 * d.thigh * d.shin * Math.cos(deg(minKnee))
-      const need = (hip: Vector3, leg: GaitLeg, s: number): number => {
-        const dx = (leg.x ?? s * stanceX) - hip.x
-        const dy = -(footF + leg.step) - hip.y
-        return hip.z - (d.ankleZ + leg.up + Math.sqrt(Math.max(0, reachSq - dx * dx - dy * dy)))
-      }
-      const hipL = _hipL.setFromMatrixPosition(this.world[this.index['hip.L']])
-      const hipR = _hipR.setFromMatrixPosition(this.world[this.index['hip.R']])
-      let drop = softMaximum(need(hipL, legs.L, 1), need(hipR, legs.R, -1))
+      const ankleZ = d.ankleZ
+      const hipL = _hipL.setFromMatrixPosition(this.world[B.hipL])
+      const hipR = _hipR.setFromMatrixPosition(this.world[B.hipR])
+      let drop = softMaximum(legNeed(hipL, legs.L, 1, stanceX, footF, ankleZ, reachSq), legNeed(hipR, legs.R, -1, stanceX, footF, ankleZ, reachSq))
       const vault = g.vault ?? 0
       const path = g.stridePath
       let carriage = -Infinity
       if (path) {
         // the reach over the cycle, both legs at each sample (the left half a cycle on)
-        const pelvisQ = this.local[this.index.pelvis].q
+        const pelvisQ = this.local[B.pelvis].q
         const steady = g.steadyCarriage ?? 0
-        const neutralL = steady > 0 ? this.neutralHip('hip.L', root, pelvisQ, _hipNL).lerp(hipL, 1 - steady) : hipL
-        const neutralR = steady > 0 ? this.neutralHip('hip.R', root, pelvisQ, _hipNR).lerp(hipR, 1 - steady) : hipR
+        const neutralL = steady > 0 ? this.neutralHip(B.hipL, root, pelvisQ, _hipNL).lerp(hipL, 1 - steady) : hipL
+        const neutralR = steady > 0 ? this.neutralHip(B.hipR, root, pelvisQ, _hipNR).lerp(hipR, 1 - steady) : hipR
         const n = path.length
+        const invN = 1 / n
+        const halfN = n >> 1
         let mean = 0, c = 0, s = 0
         for (let j = 0; j < n; j++) {
-          const v = softMaximum(need(neutralR, path[j], -1), need(neutralL, path[(j + n / 2) % n], 1))
+          const v = softMaximum(
+            legNeed(neutralR, path[j], -1, stanceX, footF, ankleZ, reachSq),
+            legNeed(neutralL, path[(j + halfN) % n], 1, stanceX, footF, ankleZ, reachSq),
+          )
           _reach[j] = v
-          carriage = Math.max(carriage, v)
-          const a = 4 * Math.PI * j / n
-          mean += v / n
-          c += 2 * v * Math.cos(a) / n
-          s += 2 * v * Math.sin(a) / n
+          if (v > carriage) carriage = v
+          const a = 4 * Math.PI * j * invN
+          mean += v * invN
+          c += 2 * v * Math.cos(a) * invN
+          s += 2 * v * Math.sin(a) * invN
         }
         if (vault > 0) {
           // a walk vaults: fit one rise and fall per step, raised until every sample is reached
           let clear = -Infinity
           for (let j = 0; j < n; j++) {
-            const a = 4 * Math.PI * j / n
-            clear = Math.max(clear, _reach[j] - (mean + c * Math.cos(a) + s * Math.sin(a)))
+            const a = 4 * Math.PI * j * invN
+            const diff = _reach[j] - (mean + c * Math.cos(a) + s * Math.sin(a))
+            if (diff > clear) clear = diff
           }
           const a = 4 * Math.PI * (g.strideCycle ?? 0)
           carriage = MathUtils.lerp(carriage, mean + c * Math.cos(a) + s * Math.sin(a) + clear, vault)
@@ -328,33 +357,41 @@ export class RobotRig {
       root.elements[14] -= drop * reachWeight * Math.min(1, minKnee / KNEE_FLOOR_ENGAGE)
     }
     root.elements[14] -= g.compression ?? 0
-    if (root.elements[14] !== this.world[this.index.pelvis].elements[14]) this.forward(root)
+    if (root.elements[14] !== this.world[B.pelvis].elements[14]) this.forward(root)
     // knee pole: pelvis front, blended with pelvis up for rigs whose legs also fold forward
-    const pelvis = _m0.extractRotation(this.world[this.index.pelvis])
+    const pelvis = _m0.extractRotation(this.world[B.pelvis])
     const pole = _v1.set(0, -1, poleUp)
     if (g.kneePoleUp !== undefined && g.yaw) {
       // A locomotion pole faces the direction of travel, not the pelvis's step-by-step
       // yaw: knees that swing with the hips wag in and out, seen from behind.
-      const q = this.local[this.index.pelvis].q
+      const q = this.local[B.pelvis].q
       pole.applyQuaternion(q).applyAxisAngle(Z_AXIS, -deg(g.yaw) * reachWeight).applyQuaternion(_q2.copy(q).invert())
     }
     pole.applyMatrix4(pelvis).normalize()
-    for (const [side, s] of SIDES) {
+    for (let si = 0; si < 2; si++) {
+      const side = SIDES[si][0], s = SIDES[si][1]
       const leg = legs[side]
       _v2.set(leg.x ?? s * stanceX, -(footF + leg.step), d.ankleZ + leg.up)
-      const knee = solveLeg(this.world[this.index[`hip.${side}`]], _v2, d.thigh, d.shin, pole, this.local[this.index[`thigh.${side}`]].q)
-      this.local[this.index[`shin.${side}`]].q.setFromAxisAngle(X_AXIS, knee)
+      const knee = solveLeg(this.world[B.hip[side]], _v2, d.thigh, d.shin, pole, this.local[B.thigh[side]].q)
+      this.local[B.shin[side]].q.setFromAxisAngle(X_AXIS, knee)
     }
     this.forward(root)
-    for (const [side] of SIDES) {
+    for (let si = 0; si < 2; si++) {
+      const side = SIDES[si][0]
       // foot held level to the ground, turned by its yaw and pitched by the gait
       const leg = legs[side]
-      const shin = _q1.setFromRotationMatrix(this.world[this.index[`shin.${side}`]]).invert()
+      const shin = _q1.setFromRotationMatrix(this.world[B.shin[side]]).invert()
       if (leg.yaw) shin.multiply(_q2.setFromAxisAngle(Z_AXIS, leg.yaw))
-      this.local[this.index[`foot.${side}`]].q.copy(shin.multiply(_q2.setFromAxisAngle(X_AXIS, leg.pitch)))
+      this.local[B.foot[side]].q.copy(shin.multiply(_q2.setFromAxisAngle(X_AXIS, leg.pitch)))
     }
     this.forward(root)
   }
+}
+
+function legNeed(hip: Vector3, leg: GaitLeg, s: number, stanceX: number, footF: number, ankleZ: number, reachSq: number): number {
+  const dx = (leg.x ?? s * stanceX) - hip.x
+  const dy = -(footF + leg.step) - hip.y
+  return hip.z - (ankleZ + leg.up + Math.sqrt(Math.max(0, reachSq - dx * dx - dy * dy)))
 }
 
 const ONE = new Vector3(1, 1, 1)

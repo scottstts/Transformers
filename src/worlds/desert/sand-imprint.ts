@@ -43,6 +43,8 @@ export interface Imprint {
 	opacity: any;
 	/** the decal's vertex on the landform and the land's slope under it */
 	land: GroundDecal;
+	/** optional pre-sampled `sandGrain()` node to avoid a duplicate noise fetch */
+	grain?: any;
 }
 
 /** Low-frequency sand variation for imprints: r = depth wander, g = held detail, b = crumble. */
@@ -66,7 +68,7 @@ export function sandImprintMaterial( i: Imprint ): THREE.MeshStandardNodeMateria
 	m.normalNode = n.transformDirection( cameraViewMatrix );
 	if ( i.land.occlusion ) m.aoNode = i.land.occlusion( positionWorld, n );
 
-	const wander = sandGrain().r.sub( 0.5 );
+	const wander = ( i.grain ?? sandGrain() ).r.sub( 0.5 );
 	const deep = h0.negate().div( i.depth ).clamp( 0, 1 );
 	// turned-over sand is a little darker (finer, shaded grains) and smoother where compacted
 	m.colorNode = ground.color.mul( mix( float( 1 ), wander.mul( 0.08 ).add( 0.85 ), i.pressed ) ).mul( float( 1 ).sub( deep.mul( 0.08 ) ) );

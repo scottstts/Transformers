@@ -252,15 +252,33 @@ function mergeBody(parts: readonly Mesh[]): BufferGeometry {
     const g = parts[part].geometry
     const p = g.getAttribute('morphPosition') ?? g.getAttribute('position')
     const n = g.getAttribute('morphNormal') ?? g.getAttribute('normal')
-    for (let i = 0; i < p.count; i++) {
-      const o = (vertex + i) * 3
-      position[o] = p.getX(i); position[o + 1] = p.getY(i); position[o + 2] = p.getZ(i)
-      normal[o] = n.getX(i); normal[o + 1] = n.getY(i); normal[o + 2] = n.getZ(i)
-      ids[vertex + i] = part
+    const count = p.count
+    if (!(p as { isInterleavedBufferAttribute?: boolean }).isInterleavedBufferAttribute && p.array instanceof Float32Array && p.array.length >= count * 3) {
+      position.set(p.array.length === count * 3 ? p.array : p.array.subarray(0, count * 3), vertex * 3)
+    } else {
+      for (let i = 0; i < count; i++) {
+        const o = (vertex + i) * 3
+        position[o] = p.getX(i); position[o + 1] = p.getY(i); position[o + 2] = p.getZ(i)
+      }
     }
+    if (!(n as { isInterleavedBufferAttribute?: boolean }).isInterleavedBufferAttribute && n.array instanceof Float32Array && n.array.length >= count * 3) {
+      normal.set(n.array.length === count * 3 ? n.array : n.array.subarray(0, count * 3), vertex * 3)
+    } else {
+      for (let i = 0; i < count; i++) {
+        const o = (vertex + i) * 3
+        normal[o] = n.getX(i); normal[o + 1] = n.getY(i); normal[o + 2] = n.getZ(i)
+      }
+    }
+    ids.fill(part, vertex, vertex + count)
     const source = g.index
-    for (let i = 0; i < (source?.count ?? p.count); i++) index[triangle++] = vertex + (source ? source.getX(i) : i)
-    vertex += p.count
+    if (source) {
+      const sArr = source.array
+      const sCount = source.count
+      for (let i = 0; i < sCount; i++) index[triangle++] = vertex + sArr[i]
+    } else {
+      for (let i = 0; i < count; i++) index[triangle++] = vertex + i
+    }
+    vertex += count
   }
   return new BufferGeometry().setAttribute('position', new BufferAttribute(position, 3))
     .setAttribute('normal', new BufferAttribute(normal, 3)).setAttribute('flashPart', new BufferAttribute(ids, 1))

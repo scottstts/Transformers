@@ -1,5 +1,5 @@
 import type { AudioMix } from '../../../../audio/mix'
-import { SPEAR_TAKES, spearTake, type SpearSound } from './spear-bank'
+import { spearBuffers, type SpearSound } from './spear-bank'
 
 /** Levels of the thrust and the slash. */
 const LEVEL: Record<SpearSound, number> = { poke: 0.5, slash: 0.55 }
@@ -16,7 +16,7 @@ const LATENCY = 0.02
  */
 export class SpearAudio {
   private readonly mix: AudioMix
-  private readonly takes: Record<SpearSound, AudioBuffer[]> = { poke: [], slash: [] }
+  private takes: Record<SpearSound, AudioBuffer[]> = { poke: [], slash: [] }
   private bus: GainNode | null = null
   private readonly last: Record<SpearSound, number> = { poke: -1, slash: -1 }
 
@@ -27,14 +27,7 @@ export class SpearAudio {
   prepare(): void {
     const ctx = this.mix.ctx
     if (!ctx || this.bus) return
-    for (const sound of ['poke', 'slash'] as const) {
-      for (let v = 0; v < SPEAR_TAKES[sound]; v++) {
-        const data = spearTake(sound, v, ctx.sampleRate)
-        const buffer = ctx.createBuffer(1, data.length, ctx.sampleRate)
-        buffer.copyToChannel(data, 0)
-        this.takes[sound].push(buffer)
-      }
-    }
+    this.takes = spearBuffers(ctx)
     // the robot's own spear, heard from the camera a dozen metres off
     const out = this.mix.output
     const gain = ctx.createGain()

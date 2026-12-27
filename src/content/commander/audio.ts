@@ -1,6 +1,6 @@
 import type { AudioMix } from '../../audio/mix'
 import { noise, voice } from '../transformer/combat/audio/shots'
-import { SPEAR_TAKES, spearTake, type SpearSound } from '../bat/combat/audio/spear-bank'
+import { spearBuffers, type SpearSound } from '../bat/combat/audio/spear-bank'
 import { STRIKE_TAKES, strikeTake } from './strike-bank'
 
 /** Swings: level of a take at strength 1, and the rate a 7 m lance plays the fitted spear at (bigger and slower is lower and longer). */
@@ -17,21 +17,13 @@ const banks = new WeakMap<BaseAudioContext, CommanderBank>()
 function commanderBank(ctx: BaseAudioContext): CommanderBank {
   let bank = banks.get(ctx)
   if (bank) return bank
-  bank = { strikes: { light: [], heavy: [] }, takes: { poke: [], slash: [] } }
+  bank = { strikes: { light: [], heavy: [] }, takes: spearBuffers(ctx) }
   for (let v = 0; v < STRIKE_TAKES; v++) {
     for (const heavy of [false, true]) {
       const data = strikeTake(v, heavy, ctx.sampleRate)
       const buffer = ctx.createBuffer(1, data.length, ctx.sampleRate)
       buffer.copyToChannel(data, 0)
       bank.strikes[heavy ? 'heavy' : 'light'].push(buffer)
-    }
-  }
-  for (const sound of ['poke', 'slash'] as const) {
-    for (let v = 0; v < SPEAR_TAKES[sound]; v++) {
-      const data = spearTake(sound, v, ctx.sampleRate)
-      const buffer = ctx.createBuffer(1, data.length, ctx.sampleRate)
-      buffer.copyToChannel(data, 0)
-      bank.takes[sound].push(buffer)
     }
   }
   banks.set(ctx, bank)

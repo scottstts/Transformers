@@ -69,6 +69,8 @@ const NEVER = 1e9;
 /** cells of a mark's grid (its two axes): a mark bends over the landform, a flat quad would cut into a dune */
 const CRATER_GRID: [ number, number ] = [ 8, 8 ];
 const FURROW_GRID: [ number, number ] = [ 2, 12 ];
+const CRATER_INDICES = CRATER_GRID[ 0 ] * CRATER_GRID[ 1 ] * 6;
+const FURROW_INDICES = FURROW_GRID[ 0 ] * FURROW_GRID[ 1 ] * 6;
 
 /** A ring of marks, each a grid whose attributes are interpolated from its four corners. */
 interface MarkRing {
@@ -102,13 +104,14 @@ function markRing( count: number, attributes: Record<string, number>, cells: [ n
 		for ( let j = 0; j < gj; j ++ ) for ( let i = 0; i < gi; i ++ ) {
 
 			const a = q * verts + j * ( gi + 1 ) + i, b = a + 1, c = a + gi + 1, d = c + 1;
-			index.set( [ a, c, b, b, c, d ], n );
-			n += 6;
+			index[ n ++ ] = a; index[ n ++ ] = c; index[ n ++ ] = b;
+			index[ n ++ ] = b; index[ n ++ ] = c; index[ n ++ ] = d;
 
 		}
 
 	}
 	geometry.setIndex( new THREE.BufferAttribute( index, 1 ) );
+	geometry.setDrawRange( 0, 0 );
 	return { geometry, attributes: out, cells, verts, written: 0 };
 
 }
@@ -191,6 +194,9 @@ export class ScorchMarks {
 			heat: corners.map( () => [ heat, seed ] ),
 			...this.levelValues( center.x, center.z ),
 		} );
+		if ( this.crater.written <= CRATERS ) this.crater.geometry.setDrawRange( 0, this.crater.written * CRATER_INDICES );
+		this.craters.visible = true;
+		if ( this.paved[ 0 ] ) this.paved[ 0 ].visible = true;
 
 	}
 
@@ -213,6 +219,9 @@ export class ScorchMarks {
 			reheat: corners.map( () => [ NEVER, 1, 0, 0 ] ),
 			...this.levelValues( ( from.x + to.x ) / 2, ( from.z + to.z ) / 2 ),
 		} );
+		if ( this.furrow.written <= FURROWS ) this.furrow.geometry.setDrawRange( 0, this.furrow.written * FURROW_INDICES );
+		this.furrows.visible = true;
+		if ( this.paved[ 1 ] ) this.paved[ 1 ].visible = true;
 		return handle;
 
 	}
@@ -231,6 +240,22 @@ export class ScorchMarks {
 
 	}
 
+	warm( on: boolean ): void {
+
+		const craters = Math.min( this.crater.written, CRATERS );
+		this.crater.geometry.setDrawRange( 0, on && craters === 0 ? CRATER_INDICES : craters * CRATER_INDICES );
+		const craterVisible = on || craters > 0;
+		this.craters.visible = craterVisible;
+		if ( this.paved[ 0 ] ) this.paved[ 0 ].visible = craterVisible;
+
+		const furrows = Math.min( this.furrow.written, FURROWS );
+		this.furrow.geometry.setDrawRange( 0, on && furrows === 0 ? FURROW_INDICES : furrows * FURROW_INDICES );
+		const furrowVisible = on || furrows > 0;
+		this.furrows.visible = furrowVisible;
+		if ( this.paved[ 1 ] ) this.paved[ 1 ].visible = furrowVisible;
+
+	}
+
 	update( dt: number ): void {
 
 		this.time.value += dt;
@@ -243,6 +268,7 @@ export class ScorchMarks {
 		mesh.frustumCulled = false;
 		mesh.receiveShadow = true;
 		mesh.renderOrder = 1.2;
+		mesh.visible = false;
 		return mesh;
 
 	}

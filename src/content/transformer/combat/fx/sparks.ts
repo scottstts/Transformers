@@ -155,15 +155,18 @@ export class Sparks {
       this.liveUntil = Math.max(this.liveUntil, this.clock + life)
     }
     const count = Math.min(b.count, MAX)
-    for (const a of [this.a0, this.a1, this.a2, this.floor]) {
-      const n = a.itemSize
-      if (start + count <= MAX) a.addUpdateRange(start * n, count * n)
+    const wrapped = start + count > MAX
+    const tail = MAX - start, head = start + count - MAX
+    const mark = (a: InstancedBufferAttribute): void => {
+      const s = a.itemSize
+      if (!wrapped) a.addUpdateRange(start * s, count * s)
       else {
-        a.addUpdateRange(start * n, (MAX - start) * n)
-        a.addUpdateRange(0, (start + count - MAX) * n)
+        a.addUpdateRange(start * s, tail * s)
+        a.addUpdateRange(0, head * s)
       }
       a.needsUpdate = true
     }
+    mark(this.a0); mark(this.a1); mark(this.a2); mark(this.floor)
     this.mesh.visible = true
   }
 }

@@ -9,7 +9,7 @@ import type { HitEvent, PullEvent } from '../../content/transformer/combat/hits'
 import type { AudioMix } from '../../audio/mix'
 import type { ContactEffects } from '../contact-effects'
 import type { Citadel } from '../../worlds/desert/citadel'
-import type { Contact } from '../collide'
+import { ColliderGrid, type Contact } from '../collide'
 import { wrap } from '../math'
 import { Soldier, SOLDIER, type SoldierImpact } from './soldier'
 import { COMMANDER } from './commander'
@@ -153,11 +153,16 @@ export class Horde {
   private readonly posts: CommanderPost[] = []
   private readonly commanders: HordeRenderer | null = null
   private readonly commanderList: Soldier[] = []
+  private readonly commanderShadowList: Soldier[] = []
   private readonly garrisons: Garrison[] = []
   private readonly pool: Soldier[] = []
   private readonly drawList: Soldier[] = []
   /** scratch: soldiers off screen whose shadows may fall into view */
   private readonly shadowList: Soldier[] = []
+  private readonly makeSoldier = (): Soldier => this.soldier()
+  private readonly onSoldierSwing = (s: Soldier): void => {
+    this.audio.swing(this.listener.distanceTo(_v.set(s.x, s.floor + 1.5, s.z)))
+  }
   /** scratch: the alerted garrisons' standing soldiers; every soldier stepped this frame and its citadel */
   private readonly fighters: Soldier[] = []
   private readonly stepped: Soldier[] = []
@@ -179,7 +184,8 @@ export class Horde {
     this.audio = new SoldierAudio(mix)
     this.object.add(this.renderer.object, this.sparks.mesh, this.billows.mesh, this.bars.mesh)
     {
-      const nav = new CitadelNav(citadel.plan, SOLDIER.radius)
+      const fortGrid = new ColliderGrid(citadel.plan.segments, citadel.plan.circles, 8)
+      const nav = new CitadelNav(citadel.plan, SOLDIER.radius, fortGrid)
       const garrisons = citadel.plan.sectors.map((sector) => createGarrison(citadel, nav, sector))
       const stronghold: Stronghold = { citadel, nav, garrisons, posts: [] }
       this.strongholds.push(stronghold)
@@ -190,7 +196,7 @@ export class Horde {
       }
       if (commander) {
         // one way-finding at the commanders' radius for all of them; their distances are the soldiers' at their size
-        const commanderNav = new CitadelNav(citadel.plan, COMMANDER.radius)
+        const commanderNav = new CitadelNav(citadel.plan, COMMANDER.radius, fortGrid)
         const scale = commander.manifest.dims.height / asset.manifest.dims.height
         for (const sector of citadel.plan.sectors) {
           const post = new CommanderPost(citadel, commanderNav, sector, commander.manifest, mix, scale)
@@ -248,16 +254,17 @@ export class Horde {
       const fighters = this.fighters
       fighters.length = 0
       let swinging = 0
-      garrisons.forEach((g, gi) => {
+      for (let gi = 0; gi < garrisons.length; gi++) {
+        const g = garrisons[gi]
         const camDist = Math.max(0, Math.hypot(camera.position.x - g.cx, camera.position.z - g.cz) - g.radius)
-        if (camDist > DRAW_FAR && !g.alert) return
+        if (camDist > DRAW_FAR && !g.alert) continue
         const rate = g.alert || camDist < SIM_NEAR ? 1 : camDist < SIM_MID ? 2 : 6
-        if (this.frame % rate !== gi % rate) return
+        if (this.frame % rate !== gi % rate) continue
         const step = dt * rate
         if (updateAlert(g, target, targetSector, step)) {
           for (const s of g.soldiers) if (s.alive) this.audio.ignite(this.listener.distanceTo(_v.set(s.x, s.floor + 1.5, s.z)))
         }
-        const fresh = reinforce(g, step, () => this.soldier(), this.serial, this.clock)
+        const fresh = reinforce(g, step, this.makeSoldier, this.serial, this.clock)
         if (fresh) {
           this.serial++
           if (g.alert) this.audio.ignite(this.listener.distanceTo(_v.set(fresh.x, fresh.floor + 1.5, fresh.z)))
@@ -287,12 +294,12 @@ export class Horde {
           }
         }
         this.decay(g, step)
-      })
+      }
       // the fight: mid-swing soldiers keep their swing; the others take their places round the robot
       let k = 0
       for (let i = 0; i < fighters.length; i++) if (fighters[i].mode !== 'attack') fighters[k++] = fighters[i]
       fighters.length = k
-      engage(citadel, nav, fighters, target, targetSector, this.clock, swinging, (s) => this.audio.swing(this.listener.distanceTo(_v.set(s.x, s.floor + 1.5, s.z))))
+      engage(citadel, nav, fighters, target, targetSector, this.clock, swinging, this.onSoldierSwing)
       for (let pi = 0; pi < posts.length; pi++) {
         // a calm commander far from the camera is stepped less often, as its garrison is
         const post = posts[pi], u = post.unit
@@ -909,19 +916,28 @@ export class Horde {
     const extra = this.shadowList
     list.length = 0
     extra.length = 0
+    const drawFarSq = DRAW_FAR * DRAW_FAR
+    const shadowFarSq = SHADOW_FAR * SHADOW_FAR
+    const camPos = camera.position
     for (const g of this.garrisons) {
       for (const s of g.soldiers) {
-        this.sphere.center.set(s.x, s.floor + 1.6 + s.y, s.z)
-        s.distance = camera.position.distanceTo(this.sphere.center)
-        if (s.distance > DRAW_FAR) continue
+        const sy = s.floor + 1.6 + s.y
+        const dx = s.x - camPos.x, dy = sy - camPos.y, dz = s.z - camPos.z
+        const d2 = dx * dx + dy * dy + dz * dz
+        if (d2 > drawFarSq) continue
+        this.sphere.center.set(s.x, sy, s.z)
         this.sphere.radius = s.alive ? 2.2 : 7
         if (this.frustum.intersectsSphere(this.sphere)) {
+          s.distance = Math.sqrt(d2)
           list.push(s)
           continue
         }
-        if (s.distance > SHADOW_FAR) continue
+        if (d2 > shadowFarSq) continue
         this.sphere.radius += SHADOW_REACH
-        if (this.frustum.intersectsSphere(this.sphere)) extra.push(s)
+        if (this.frustum.intersectsSphere(this.sphere)) {
+          s.distance = Math.sqrt(d2)
+          extra.push(s)
+        }
       }
     }
     list.sort((a, b) => a.distance - b.distance)
@@ -950,28 +966,35 @@ export class Horde {
     const renderer = this.commanders
     if (!renderer) return
     const list = this.commanderList
+    const extra = this.commanderShadowList
     list.length = 0
-    let visible = 0
-    // the visible ones first; then those just off screen whose shadows reach into view, which only cast
-    for (let pass = 0; pass < 2; pass++) {
-      for (const post of this.posts) {
-        const c = post.unit
-        if (post.gone) continue
-        this.sphere.center.set(c.x, c.floor + 3.4 + c.y, c.z)
-        c.distance = camera.position.distanceTo(this.sphere.center)
-        if (c.distance > DRAW_FAR) continue
-        this.sphere.radius = c.alive ? COMMANDER_SPHERE[0] : COMMANDER_SPHERE[1]
-        const seen = this.frustum.intersectsSphere(this.sphere)
-        if (pass === 0) {
-          if (seen) list.push(c)
-          continue
-        }
-        if (seen || c.distance > SHADOW_FAR) continue
-        this.sphere.radius += COMMANDER_SHADOW_REACH
-        if (this.frustum.intersectsSphere(this.sphere)) list.push(c)
+    extra.length = 0
+    const drawFarSq = DRAW_FAR * DRAW_FAR
+    const shadowFarSq = SHADOW_FAR * SHADOW_FAR
+    const camPos = camera.position
+    for (const post of this.posts) {
+      const c = post.unit
+      if (post.gone) continue
+      const cy = c.floor + 3.4 + c.y
+      const dx = c.x - camPos.x, dy = cy - camPos.y, dz = c.z - camPos.z
+      const d2 = dx * dx + dy * dy + dz * dz
+      if (d2 > drawFarSq) continue
+      this.sphere.center.set(c.x, cy, c.z)
+      this.sphere.radius = c.alive ? COMMANDER_SPHERE[0] : COMMANDER_SPHERE[1]
+      if (this.frustum.intersectsSphere(this.sphere)) {
+        c.distance = Math.sqrt(d2)
+        list.push(c)
+        continue
       }
-      if (pass === 0) visible = list.length
+      if (d2 > shadowFarSq) continue
+      this.sphere.radius += COMMANDER_SHADOW_REACH
+      if (this.frustum.intersectsSphere(this.sphere)) {
+        c.distance = Math.sqrt(d2)
+        extra.push(c)
+      }
     }
+    const visible = list.length
+    for (let i = 0; i < extra.length; i++) list.push(extra[i])
     for (const c of list) c.refresh()
     renderer.draw(list, visible)
     for (let i = 0; i < visible; i++) {

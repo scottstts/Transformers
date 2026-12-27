@@ -42,7 +42,7 @@ export class GameSession {
   readonly environment: ReturnType<typeof createDesertWorld>
   readonly world: DesertWorld
   readonly state = createMotionState()
-  readonly audio = new AudioMix()
+  readonly audio: AudioMix
   readonly cameraRig: FollowCamera
   readonly input: GameInput
   readonly pipeline: GamePostPipeline
@@ -109,7 +109,8 @@ export class GameSession {
   /** called when the player is held at the citadel (the car at its ring, the robot against its walls, the car form refused inside), or no longer (UI hint) */
   onFortHold: ((hold: FortHold) => void) | null = null
 
-  constructor(renderer: WebGPURenderer, camera: PerspectiveCamera, entry: RosterEntry, asset: PlayableTransformerAsset, soldiers: SoldierAsset, commander: SoldierAsset, citadel: CitadelAsset, onFrameError: (error: Error) => void) {
+  constructor(renderer: WebGPURenderer, camera: PerspectiveCamera, entry: RosterEntry, asset: PlayableTransformerAsset, soldiers: SoldierAsset, commander: SoldierAsset, citadel: CitadelAsset, onFrameError: (error: Error) => void, audio = new AudioMix()) {
+    this.audio = audio
     this.environment = createDesertWorld(this.scene, citadel)
     this.world = this.environment.world
     this.renderer = renderer
@@ -253,16 +254,12 @@ export class GameSession {
         const restoreModelCulling = disableCulling(next.model.root)
         const restoreEffectsCulling = disableCulling(next.effects.object)
         try {
-          await this.renderer.compileAsync(next.model.root, this.camera, this.scene)
-          await this.renderer.compileAsync(next.effects.object, this.camera, this.scene)
           this.built.set(entry.id, next)
           this.swap(next)
-          // The frames under the cover draw its every effect (`updateAndRender`):
-          // compileAsync alone left pipelines and uploads to the first real
-          // draw, a frame's update hides idle effects again, and a draw from
-          // here would reuse the scene pass the loop already drew this frame
-          // (three draws a pass once per frame), so the gun's flashes, tracers
-          // and casings would first be drawn at its first burst.
+          // The frames under the cover draw every effect directly through the
+          // real HDR+MRT post pipeline and shadow passes, compiling the exact
+          // pipelines and uploading every geometry/buffer without wasting work
+          // on compileAsync's single-target canvas pipelines.
           this.warming = next
           await this.settleFrames(SWITCH_SETTLE_FRAMES)
           return true
@@ -271,6 +268,7 @@ export class GameSession {
           restoreEffectsCulling()
           restoreModelCulling()
           next.combat.effects.warm(false)
+          this.pipeline.resetHistory()
         }
       } finally {
         this.audio.hold(false)
@@ -289,32 +287,47 @@ export class GameSession {
   }
 
   /**
-   * Compile and draw every path the scene can use, including the hidden
-   * combat weapon and its shadow, the soldiers' every tier and the citadel
-   * wherever they stand (culling is off for this draw, so the parts of the
-   * world outside the start view, and their shadow casters, are ready before
-   * they first come into sight).
+   * Draw every path the scene can use through the real HDR+MRT post pipeline
+   * and shadow passes, including the hidden combat weapon and its shadow,
+   * vehicle effects, the soldiers' every tier and the citadel wherever they
+   * stand (culling is off for this draw, so every pipeline and geometry upload
+   * finishes before the entry screen reports ready).
    */
   async compile(): Promise<void> {
+    // Yield once so the 'Compiling shaders' boot stage paints before the synchronous warm-up draw.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
     const effects = this.character.combat.effects
     effects.warm(true)
     this.environment.contactEffects.warm(true)
     this.horde.warm(true)
+    const restoreEffects = revealHidden(this.character.effects.object)
     const restoreWorld = this.world.reveal()
     const restoreCulling = disableCulling(this.scene)
     try {
-      await this.renderer.compileAsync(this.scene, this.camera)
-      // compileAsync prepares pipelines, but a real hidden draw also forces
-      // first-use geometry uploads before the entry screen can report ready.
+      // Advance nodeFrame once before rendering through the real post pipeline
+      // (setAnimationLoop has not started yet, and PassNode skips frameId 0).
+      // Skipping renderer.compileAsync avoids compiling hundreds of throwaway
+      // single-target canvas pipelines that the HDR+MRT pipeline never uses.
+      this.lightSlots.update()
+      this.advanceNodeFrame()
       this.pipeline.render()
       await this.waitForGpu()
     } finally {
       restoreCulling()
       restoreWorld()
+      restoreEffects()
       effects.warm(false)
       this.environment.contactEffects.warm(false)
       this.horde.warm(false)
+      // Discard the warm-up image from temporal history and advance frameId so
+      // startGame's first real session.frame() renders a clean opening frame.
+      this.pipeline.resetHistory()
+      this.advanceNodeFrame()
     }
+  }
+
+  private advanceNodeFrame(): void {
+    (this.renderer as unknown as { _nodes: { nodeFrame: { update(): void } } })._nodes.nodeFrame.update()
   }
 
   /** Let the render loop draw `frames` frames, then wait until the GPU has finished them. */

@@ -20,12 +20,14 @@ export class Grit {
 
 	private readonly pos = new Float32Array( MAX * 3 );
 	private readonly vel = new Float32Array( MAX * 3 );
-	private readonly alive = new Uint8Array( MAX );
+	private readonly active = new Int32Array( MAX );
+	private readonly activePos = new Int32Array( MAX ).fill( - 1 );
 	private readonly aPos: THREE.InstancedBufferAttribute;
 	private readonly aSize: THREE.InstancedBufferAttribute;
 	private readonly mesh: THREE.Sprite;
 	private cursor = 0;
 	private count = 0;
+	private warming = false;
 
 	/** the ground the clods land on */
 	private readonly ground: Ground;
@@ -58,6 +60,7 @@ export class Grit {
 		this.mesh = new THREE.Sprite( m );
 		this.mesh.count = MAX;
 		this.mesh.frustumCulled = false;
+		this.mesh.visible = false;
 		scene.add( this.mesh );
 
 	}
@@ -75,8 +78,13 @@ export class Grit {
 			n -= 1;
 			const i = this.cursor;
 			this.cursor = ( this.cursor + 1 ) % MAX;
-			if ( ! this.alive[ i ] ) this.count ++;
-			this.alive[ i ] = 1;
+			if ( this.activePos[ i ] < 0 ) {
+
+				this.activePos[ i ] = this.count;
+				this.active[ this.count ++ ] = i;
+
+			}
+			this.mesh.visible = true;
 			const speed = s * ( 0.5 + Math.random() * 0.8 );
 			const spread = ( Math.random() - 0.5 ) * 0.9;
 			const j = i * 3;
@@ -105,8 +113,13 @@ export class Grit {
 
 			const i = this.cursor;
 			this.cursor = ( this.cursor + 1 ) % MAX;
-			if ( ! this.alive[ i ] ) this.count ++;
-			this.alive[ i ] = 1;
+			if ( this.activePos[ i ] < 0 ) {
+
+				this.activePos[ i ] = this.count;
+				this.active[ this.count ++ ] = i;
+
+			}
+			this.mesh.visible = true;
 			// a direction in the cone, kept above the horizon
 			let x = dir.x * ( 1 - spread ) + ( Math.random() * 2 - 1 ) * spread;
 			let y = dir.y * ( 1 - spread ) + Math.random() * spread;
@@ -128,15 +141,31 @@ export class Grit {
 
 	}
 
+	warm( on: boolean ): void {
+
+		this.warming = on;
+		this.mesh.visible = on || this.count > 0;
+
+	}
+
 	update( dt: number ): void {
 
 		// nothing in the air: the last upload already cleared the final clods
-		if ( this.count === 0 ) return;
-		const P = this.pos, V = this.vel, O = this.aPos.array as Float32Array, S = this.aSize.array as Float32Array;
-		const drag = Math.exp( - DRAG * dt );
-		for ( let i = 0; i < MAX; i ++ ) {
+		if ( this.count === 0 ) {
 
-			if ( ! this.alive[ i ] ) continue;
+			this.mesh.visible = this.warming;
+			return;
+
+		}
+		const P = this.pos, V = this.vel, O = this.aPos.array as Float32Array, S = this.aSize.array as Float32Array;
+		const active = this.active, activePos = this.activePos;
+		const drag = Math.exp( - DRAG * dt );
+		let minSlot = MAX, maxSlot = - 1;
+		for ( let a = this.count - 1; a >= 0; a -- ) {
+
+			const i = active[ a ];
+			if ( i < minSlot ) minSlot = i;
+			if ( i > maxSlot ) maxSlot = i;
 			const j = i * 3;
 			V[ j ] *= drag;
 			V[ j + 1 ] = V[ j + 1 ] * drag - GRAVITY * dt;
@@ -147,8 +176,10 @@ export class Grit {
 			// back on the ground: it settles into the sand and is gone
 			if ( P[ j + 1 ] <= this.ground.height( P[ j ], P[ j + 2 ] ) ) {
 
-				this.alive[ i ] = 0;
-				this.count --;
+				const last = active[ -- this.count ];
+				active[ a ] = last;
+				activePos[ last ] = a;
+				activePos[ i ] = - 1;
 				S[ i * 2 ] = 0;
 				continue;
 
@@ -156,8 +187,16 @@ export class Grit {
 			O[ j ] = P[ j ]; O[ j + 1 ] = P[ j + 1 ]; O[ j + 2 ] = P[ j + 2 ];
 
 		}
-		this.aPos.needsUpdate = true;
-		this.aSize.needsUpdate = true;
+		if ( maxSlot >= minSlot ) {
+
+			const span = maxSlot - minSlot + 1;
+			this.aPos.addUpdateRange( minSlot * 3, span * 3 );
+			this.aPos.needsUpdate = true;
+			this.aSize.addUpdateRange( minSlot * 2, span * 2 );
+			this.aSize.needsUpdate = true;
+
+		}
+		this.mesh.visible = this.warming || this.count > 0;
 
 	}
 

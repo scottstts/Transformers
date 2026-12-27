@@ -170,6 +170,11 @@ export class DesertSurface implements ContactEffects {
   }
 
   warm(on: boolean): void {
+    this.tracks.warm(on)
+    this.footprints.warm(on)
+    this.scorch.warm(on)
+    this.dust.warm(on)
+    this.grit.warm(on)
     this.debris.warm(on)
     this.deck.warm(on)
   }

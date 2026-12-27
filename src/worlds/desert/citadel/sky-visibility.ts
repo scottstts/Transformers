@@ -1,5 +1,5 @@
-import { DataTexture, FloatType, HalfFloatType, LinearFilter, NearestFilter, RedFormat, RGFormat, StorageTexture, type Mesh, type Node, type WebGPURenderer } from 'three/webgpu'
-import { Fn, Loop, atan, clamp, cos, float, instanceIndex, int, ivec2, max, min, mix, select, sin, smoothstep, texture, textureLoad, textureStore, uniform, uvec2, vec2, vec3, vec4 } from 'three/tsl'
+import { DataTexture, FloatType, HalfFloatType, LinearFilter, NearestFilter, RedFormat, RGFormat, StorageTexture, type BufferGeometry, type Mesh, type Node, type WebGPURenderer } from 'three/webgpu'
+import { Fn, If, Loop, atan, clamp, cos, float, globalId, int, ivec2, max, min, mix, select, sin, smoothstep, texture, textureLoad, textureStore, uniform, uvec2, vec2, vec3, vec4 } from 'three/tsl'
 import type { CitadelFloor } from './floor'
 import { groundLevels, rasterizeOccupancy } from './occupancy'
 
@@ -70,7 +70,7 @@ export class SkyVisibility {
   /** Diagnostic isolation without rebuilding materials. */
   readonly strength = uniform(1)
 
-  constructor(meshes: readonly Mesh[], floor: CitadelFloor, centreX: number, centreZ: number, half: number) {
+  constructor(meshes: readonly Mesh[], floor: CitadelFloor, centreX: number, centreZ: number, half: number, worldCache?: ReadonlyMap<BufferGeometry, Float32Array>) {
     this.x0 = centreX - half
     this.z0 = centreZ - half
     this.size = half * 2
@@ -78,8 +78,8 @@ export class SkyVisibility {
     const occluders = meshes.filter((m) => !/:(paving|deck|light):/.test(m.name))
     const cell = this.size / CELLS
     const floorCells = new Float32Array(CELLS * CELLS)
-    for (let j = 0; j < CELLS; j++) for (let i = 0; i < CELLS; i++) floorCells[j * CELLS + i] = floor.rasterHeight(this.x0 + (i + 0.5) * cell, this.z0 + (j + 0.5) * cell)
-    const occupancy = rasterizeOccupancy(occluders, CELLS, this.x0, this.z0, this.size, floorCells)
+    floor.sampleRasterGrid(this.x0, this.z0, cell, CELLS, floorCells)
+    const occupancy = rasterizeOccupancy(occluders, CELLS, this.x0, this.z0, this.size, floorCells, worldCache)
     const { top, bottom } = occupancy
     this.ground = new DataTexture(groundLevels(floorCells, occupancy, CELLS), CELLS, CELLS, RedFormat, FloatType)
     this.ground.minFilter = this.ground.magFilter = NearestFilter
@@ -110,51 +110,63 @@ export class SkyVisibility {
     // `name` is supported by TSL at runtime but absent from r186's typings.
     const radialSteps = { start: 0, end: STEPS, name: 'radialStep' }
     const kernel = Fn(() => {
-      const i = int(instanceIndex.mod(CELLS))
-      const j = int(instanceIndex.div(CELLS))
+      const i = int(globalId.x)
+      const j = int(globalId.y)
       const at = vec2(float(i).add(0.5), float(j).add(0.5)).mul(cell)
       const out = ivec2(i, j)
       // the slices stand over the ground under the cell
       const base = textureLoad(this.ground, out).r
-      SLICES.forEach((slice, s) => {
-        const y = base.add(slice)
-        const series = vec3(0).toVar()
-        const up = float(0).toVar()
-        // Nested TSL Loops each default to `i`; give them distinct shader
-        // indices so radial steps cannot replace the azimuth in `dir`.
-        Loop(DIRECTIONS, ({ i: azimuth }) => {
-          const angle = float(azimuth).mul((2 * Math.PI) / DIRECTIONS)
-          const dir = vec2(cos(angle), sin(angle))
-          const horizon = float(0).toVar()
-          const lower = float(1e6).toVar()
-          const dist = float(FIRST).toVar()
-          Loop(radialSteps, () => {
-            const q = at.add(dir.mul(dist)).div(cell)
-            const texel = ivec2(clamp(q, vec2(0), vec2(CELLS - 1)))
-            const span = textureLoad(this.heights, texel)
-            const h = span.r
-            const near = float(1).sub(dist.div(RADIUS).pow(2)).max(0)
-            horizon.assign(max(horizon, h.sub(y).div(dist).mul(near)))
+      const ys = SLICES.map((slice) => base.add(slice))
+      const series = SLICES.map(() => vec3(0).toVar())
+      const ups = SLICES.map(() => float(0).toVar())
+      // Nested TSL Loops each default to `i`; give them distinct shader
+      // indices so radial steps cannot replace the azimuth in `dir`.
+      // All three slices march the same radial texels once (160 loads instead of 480).
+      Loop(DIRECTIONS, ({ i: azimuth }) => {
+        const angle = float(azimuth).mul((2 * Math.PI) / DIRECTIONS)
+        const dir = vec2(cos(angle), sin(angle))
+        const horizons = SLICES.map(() => float(0).toVar())
+        const lowers = SLICES.map(() => float(1e6).toVar())
+        const dist = float(FIRST).toVar()
+        Loop(radialSteps, () => {
+          const q = at.add(dir.mul(dist)).div(cell)
+          const texel = ivec2(clamp(q, vec2(0), vec2(CELLS - 1)))
+          const span = textureLoad(this.heights, texel)
+          const h = span.r
+          const b = span.g
+          const invDist = float(1).div(dist)
+          const near = float(1).sub(dist.div(RADIUS).pow(2)).max(0)
+          const scale = invDist.mul(near)
+          for (let s = 0; s < SLICES.length; s++) {
+            const y = ys[s]
+            horizons[s].assign(max(horizons[s], h.sub(y).mul(scale)))
             // Retain the open angles below an overhead span. Grounded
             // bodies have a zero lower horizon and keep the original AO.
-            const low = max(span.g.sub(y), 0).div(dist)
-            lower.assign(min(lower, select(h.greaterThan(y), low, float(1e6))))
-            dist.mulAssign(GROWTH)
-          })
+            const low = max(b.sub(y), 0).mul(invDist)
+            lowers[s].assign(min(lowers[s], select(h.greaterThan(y), low, float(1e6))))
+          }
+          dist.mulAssign(GROWTH)
+        })
+        const basis = vec3(1, dir.x.mul(2), dir.y.mul(2))
+        for (let s = 0; s < SLICES.length; s++) {
+          const horizon = horizons[s]
           const theta = atan(horizon)
-          const below = min(lower, horizon)
+          const below = min(lowers[s], horizon)
           const bottomTheta = atan(below)
           // a level surface: the sky above the horizon, cosine-weighted; a wall facing this way: its share of the sky there
-          up.addAssign(float(1).div(horizon.mul(horizon).add(1)).add(below.mul(below).div(below.mul(below).add(1))))
+          ups[s].addAssign(float(1).div(horizon.mul(horizon).add(1)).add(below.mul(below).div(below.mul(below).add(1))))
           const wall = float(1).sub(theta.sub(bottomTheta).mul(2).add(sin(theta.mul(2)).sub(sin(bottomTheta.mul(2)))).div(Math.PI))
-          series.addAssign(vec3(1, dir.x.mul(2), dir.y.mul(2)).mul(wall))
-        })
-        textureStore(this.visibility, uvec2(out).add(uvec2((s % 2) * CELLS, Math.floor(s / 2) * CELLS)), vec4(series.div(DIRECTIONS), up.div(DIRECTIONS)))
+          series[s].addAssign(basis.mul(wall))
+        }
       })
+      for (let s = 0; s < SLICES.length; s++) {
+        textureStore(this.visibility, uvec2(out).add(uvec2((s % 2) * CELLS, Math.floor(s / 2) * CELLS)), vec4(series[s].div(DIRECTIONS), ups[s].div(DIRECTIONS)))
+      }
       // the cell's top over its ground (a roof over a floor, or a solid mass), and the ground
       const top = textureLoad(this.heights, out).r.sub(base)
       textureStore(this.visibility, uvec2(out).add(uvec2(CELLS, CELLS)), vec4(top, base, 0, 0))
-    })().compute(CELLS * CELLS, [64])
+    })().computeKernel([8, 8])
+    kernel.dispatchSize = [CELLS / 8, CELLS / 8]
     renderer.compute(kernel)
     this.baked.value = 1
   }
@@ -164,34 +176,51 @@ export class SkyVisibility {
    * ambient occlusion. 1 outside the citadel's rectangle, and before the bake.
    */
   node(position: Node<'vec3'>, normal: Node<'vec3'>): Node<'float'> {
-    const p = position.add(normal.mul(vec3(...OFFSET)))
-    const uv = p.xz.sub(vec2(this.x0, this.z0)).div(this.size)
-    const inside = smoothstep(0, 0.02, min(min(uv.x, uv.y), min(float(1).sub(uv.x), float(1).sub(uv.y))))
-    // Clamp to each tile's texel centres so bilinear filtering never crosses a slice boundary.
-    const tileUv = clamp(uv, vec2(0.5 / CELLS), vec2(1 - 0.5 / CELLS))
-    const sample = (x: number, y: number) => texture(this.visibility, tileUv.add(vec2(x, y)).mul(0.5))
-    // the cell's (top, ground), unfiltered: roof occupancy is discrete, and
-    // filtering a tower's height with open ground invents a roof beyond its
-    // footprint and darkens that edge
-    const cell = textureLoad(this.visibility, ivec2(tileUv.mul(CELLS)).add(ivec2(CELLS, CELLS)))
-    // the slice pair the height over the ground falls between
-    const y = p.y.sub(cell.g)
-    const t01 = clamp(y.sub(SLICES[0]).div(SLICES[1] - SLICES[0]), 0, 1)
-    const t12 = clamp(y.sub(SLICES[1]).div(SLICES[2] - SLICES[1]), 0, 1)
-    const open = smoothstep(SLICES[2], 14, y)
-    // (mean, cos, sin, level) at its height; open air above the slices
-    const c = mix(mix(mix(sample(0, 0), sample(1, 0), t01), sample(0, 1), t12), vec4(1, 0, 0, 1), open)
-    const n = normal
-    const across = n.x.mul(n.x).add(n.z.mul(n.z))
-    // the azimuth series convolved with the face's clamped cosine: mean + pi/4 (a cos + b sin)
-    const facing = clamp(c.x.add(c.y.mul(n.x).add(c.z.mul(n.z)).div(across.sqrt().max(1e-4)).mul(Math.PI / 4)), 0, 1)
-    // across, up and down shares sum to one for a unit normal; a downward face sees the mean round it
-    let sky = across.mul(facing).add(max(n.y, 0).pow(2).mul(c.w)).add(max(n.y.negate(), 0).pow(2).mul(c.x))
-    // under a roof a level surface sees only what comes in at the sides
-    const roofed = smoothstep(0.2, 0.8, cell.r.sub(y)).mul(max(n.y, 0).pow(2))
-    sky = mix(sky, sky.min(c.x.mul(0.5)), roofed)
-    const visibility = mix(float(1), max(multiBounce(sky), FLOOR), inside.mul(this.baked).mul(this.strength))
-    return visibility as Node<'float'>
+    return Fn(() => {
+      const p = position.add(normal.mul(vec3(...OFFSET)))
+      const uv = p.xz.sub(vec2(this.x0, this.z0)).div(this.size)
+      const inside = smoothstep(0, 0.02, min(min(uv.x, uv.y), min(float(1).sub(uv.x), float(1).sub(uv.y))))
+      const weight = inside.mul(this.baked).mul(this.strength).toVar()
+      const out = float(1).toVar()
+      If(weight.greaterThan(0), () => {
+        // Clamp to each tile's texel centres so bilinear filtering never crosses a slice boundary.
+        const tileUv = clamp(uv, vec2(0.5 / CELLS), vec2(1 - 0.5 / CELLS))
+        // `visibility` has no mipmaps, so explicit level 0 matches implicit sampling and stays legal in non-uniform branches.
+        const sample = (x: number, y: number) => texture(this.visibility, tileUv.add(vec2(x, y)).mul(0.5)).level(float(0))
+        // the cell's (top, ground), unfiltered: roof occupancy is discrete, and
+        // filtering a tower's height with open ground invents a roof beyond its
+        // footprint and darkens that edge
+        const cell = textureLoad(this.visibility, ivec2(tileUv.mul(CELLS)).add(ivec2(CELLS, CELLS)))
+        // the slice pair the height over the ground falls between (fetch only the slices that contribute)
+        const y = p.y.sub(cell.g)
+        const c = vec4(1, 0, 0, 1).toVar()
+        If(y.lessThan(14), () => {
+          If(y.lessThanEqual(SLICES[0]), () => {
+            c.assign(sample(0, 0))
+          }).ElseIf(y.lessThanEqual(SLICES[1]), () => {
+            const t01 = y.sub(SLICES[0]).div(SLICES[1] - SLICES[0])
+            c.assign(mix(sample(0, 0), sample(1, 0), t01))
+          }).ElseIf(y.lessThanEqual(SLICES[2]), () => {
+            const t12 = y.sub(SLICES[1]).div(SLICES[2] - SLICES[1])
+            c.assign(mix(sample(1, 0), sample(0, 1), t12))
+          }).Else(() => {
+            const open = smoothstep(SLICES[2], 14, y)
+            c.assign(mix(sample(0, 1), vec4(1, 0, 0, 1), open))
+          })
+        })
+        const n = normal
+        const across = n.x.mul(n.x).add(n.z.mul(n.z))
+        // the azimuth series convolved with the face's clamped cosine: mean + pi/4 (a cos + b sin)
+        const facing = clamp(c.x.add(c.y.mul(n.x).add(c.z.mul(n.z)).div(across.sqrt().max(1e-4)).mul(Math.PI / 4)), 0, 1)
+        // across, up and down shares sum to one for a unit normal; a downward face sees the mean round it
+        const sky = across.mul(facing).add(max(n.y, 0).pow(2).mul(c.w)).add(max(n.y.negate(), 0).pow(2).mul(c.x)).toVar()
+        // under a roof a level surface sees only what comes in at the sides
+        const roofed = smoothstep(0.2, 0.8, cell.r.sub(y)).mul(max(n.y, 0).pow(2))
+        sky.assign(mix(sky, sky.min(c.x.mul(0.5)), roofed))
+        out.assign(mix(float(1), max(multiBounce(sky), FLOOR), weight))
+      })
+      return out
+    })() as Node<'float'>
   }
 }
 

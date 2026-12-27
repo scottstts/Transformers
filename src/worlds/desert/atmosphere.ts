@@ -133,44 +133,96 @@ function miePhase(mu: number): number {
 }
 
 /**
- * March a view ray from the eye: `elevation` (rad), `azimuth` from the sun
- * (rad). Calls `record(t, inscatter, transmittance)` at each distance in
- * `marks` (ascending, m; Infinity: the end of the ray).
+ * March one elevation's view ray from the eye, factoring out the
+ * azimuth-dependent phase functions (which are constant along the ray):
+ * `S(az) = IR * (pR(az) + iso) + IM * (pM(az) + iso)`. Calls `record(k, IR, IM, T)`
+ * at each ascending distance in `marks` (`Infinity`: the end of the ray).
  */
-function march(elevation: number, azimuth: number, marks: readonly number[], record: (k: number, inscatter: RGB, transmittance: RGB) => void, steps: number): void {
+const ISO = MULTIPLE / (4 * Math.PI)
+const _IR: RGB = [0, 0, 0]
+const _IM: RGB = [0, 0, 0]
+const _T: RGB = [1, 1, 1]
+
+function marchElevation(
+  elevation: number,
+  marks: readonly number[],
+  record: (k: number, inscatterR: RGB, inscatterM: RGB, transmittance: RGB) => void,
+  steps: number,
+): void {
   const r0 = PLANET + EYE
-  const sin = Math.sin(elevation)
-  const mu = Math.cos(elevation) * Math.cos(sunElevation) * Math.cos(azimuth) + sin * Math.sin(sunElevation)
-  const pR = rayleighPhase(mu), pM = miePhase(mu)
-  const { top, ground } = reach(r0, sin)
+  const sinEl = Math.sin(elevation)
+  const b0 = r0 * sinEl
+  const top = -b0 + Math.sqrt(Math.max(0, b0 * b0 - (r0 * r0 - TOP * TOP)))
+  const disc = b0 * b0 - (r0 * r0 - PLANET * PLANET)
+  const ground = sinEl < 0 && disc >= 0 ? -b0 - Math.sqrt(disc) : Infinity
   const end = Math.min(top, ground)
-  const S: RGB = [0, 0, 0], T: RGB = [1, 1, 1]
-  const sR: RGB = [0, 0, 0], sM: RGB = [0, 0, 0], e: RGB = [0, 0, 0], ts: RGB = [0, 0, 0]
+  _IR[0] = 0; _IR[1] = 0; _IR[2] = 0
+  _IM[0] = 0; _IM[1] = 0; _IM[2] = 0
+  _T[0] = 1; _T[1] = 1; _T[2] = 1
   let t = 0
   let k = 0
+  const invRayleighH = -1 / RAYLEIGH_HEIGHT
+  const invDustH = -1 / DUST_HEIGHT
+  const invTableTop = 1 / SUN_TABLE_TOP
+  const maxIdx = SUN_TABLE - 2
+  const tableScale = SUN_TABLE - 1
+  const r0sq = r0 * r0
+  const twoR0Sin = 2 * r0 * sinEl
+  const r0c = RAYLEIGH[0], r1c = RAYLEIGH[1], r2c = RAYLEIGH[2]
+  const m0c = DUST * DUST_ALBEDO[0], m1c = DUST * DUST_ALBEDO[1], m2c = DUST * DUST_ALBEDO[2]
+  const sol0 = SOLAR[0], sol1 = SOLAR[1], sol2 = SOLAR[2]
   // one mark: steps crowd toward the eye (quadratically), where a near-horizontal ray is in the haze; several: even steps between them
   const crowd = marks.length === 1
-  for (const mark of marks) {
-    const to = Math.min(mark, end)
+  for (let mi = 0; mi < marks.length; mi++) {
+    const mark = marks[mi]
+    const to = mark < end ? mark : end
     const n = crowd ? steps : Math.max(2, Math.ceil(steps / marks.length))
+    const invN = 1 / n
+    const span = to - t
     for (let i = 0; i < n; i++) {
-      const a = crowd ? t + (to - t) * (i / n) ** 2 : t + (to - t) * (i / n)
-      const b = crowd ? t + (to - t) * ((i + 1) / n) ** 2 : t + (to - t) * ((i + 1) / n)
-      const dt = b - a
-      const tm = (a + b) / 2
-      const h = Math.sqrt(r0 * r0 + tm * tm + 2 * r0 * tm * sin) - PLANET
-      coefficients(h, sR, sM, e)
-      sunTransmittance(h, ts)
-      for (let c = 0; c < 3; c++) {
-        const step = Math.exp(-e[c] * dt)
-        const source = SOLAR[c] * ts[c] * (sR[c] * pR + sM[c] * pM + MULTIPLE * (sR[c] + sM[c]) / (4 * Math.PI))
-        // exact integral of a constant source over the step
-        S[c] += T[c] * source * (1 - step) / Math.max(e[c], 1e-12)
-        T[c] *= step
+      let a: number, b: number
+      if (crowd) {
+        const u0 = i * invN, u1 = (i + 1) * invN
+        a = t + span * u0 * u0
+        b = t + span * u1 * u1
+      } else {
+        a = t + span * (i * invN)
+        b = t + span * ((i + 1) * invN)
       }
+      const dt = b - a
+      const tm = (a + b) * 0.5
+      const h = Math.sqrt(r0sq + tm * tm + twoR0Sin * tm) - PLANET
+      const rD = Math.exp(h * invRayleighH)
+      const mD = Math.exp((h > 0 ? h : 0) * invDustH)
+      const u = h <= 0 ? 0 : h >= SUN_TABLE_TOP ? 1 : h * invTableTop
+      const x = Math.sqrt(u) * tableScale
+      let ti = Math.floor(x)
+      if (ti > maxIdx) ti = maxIdx
+      const f = x - ti
+      const f1 = 1 - f
+      const o0 = ti * 3, o1 = o0 + 3
+      const ts0 = sunTable[o0] * f1 + sunTable[o1] * f
+      const ts1 = sunTable[o0 + 1] * f1 + sunTable[o1 + 1] * f
+      const ts2 = sunTable[o0 + 2] * f1 + sunTable[o1 + 2] * f
+
+      const dExt = DUST * mD
+      const sR0 = r0c * rD, sM0 = m0c * mD, e0 = sR0 + dExt
+      const step0 = Math.exp(-e0 * dt)
+      const w0 = _T[0] * sol0 * ts0 * (1 - step0) / (e0 > 1e-12 ? e0 : 1e-12)
+      _IR[0] += w0 * sR0; _IM[0] += w0 * sM0; _T[0] *= step0
+
+      const sR1 = r1c * rD, sM1 = m1c * mD, e1 = sR1 + dExt
+      const step1 = Math.exp(-e1 * dt)
+      const w1 = _T[1] * sol1 * ts1 * (1 - step1) / (e1 > 1e-12 ? e1 : 1e-12)
+      _IR[1] += w1 * sR1; _IM[1] += w1 * sM1; _T[1] *= step1
+
+      const sR2 = r2c * rD, sM2 = m2c * mD, e2 = sR2 + dExt
+      const step2 = Math.exp(-e2 * dt)
+      const w2 = _T[2] * sol2 * ts2 * (1 - step2) / (e2 > 1e-12 ? e2 : 1e-12)
+      _IR[2] += w2 * sR2; _IM[2] += w2 * sM2; _T[2] *= step2
     }
     t = to
-    record(k++, S, T)
+    record(k++, _IR, _IM, _T)
   }
 }
 
@@ -190,13 +242,33 @@ const skyElevation = (v: number): number => {
 /** irradiance on the ground from the sky above it (cosine-weighted) */
 const skyIrradiance: RGB = [0, 0, 0]
 {
-  const rows: number[] = []
-  for (let j = 0; j < SKY_H; j++) rows.push(skyElevation((j + 0.5) / SKY_H))
+  const cosSun = Math.cos(sunElevation), sinSun = Math.sin(sunElevation)
+  const cosSkyAz = new Float64Array(SKY_W)
+  for (let i = 0; i < SKY_W; i++) cosSkyAz[i] = Math.cos(((i + 0.5) / SKY_W) * Math.PI)
+  const rows = new Float64Array(SKY_H)
+  for (let j = 0; j < SKY_H; j++) rows[j] = skyElevation((j + 0.5) / SKY_H)
+  const endMark = [Infinity] as const
+  // above the horizon: one ray march per elevation row, evaluated across all azimuths
   for (let j = 0; j < SKY_H; j++) {
-    for (let i = 0; i < SKY_W; i++) {
-      const az = ((i + 0.5) / SKY_W) * Math.PI
-      march(rows[j], az, [Infinity], (_, S) => skyData.set([S[0], S[1], S[2], 1], (j * SKY_W + i) * 4), 48)
-    }
+    const el = rows[j]
+    if (el < 0) continue
+    const cosElCosSun = Math.cos(el) * cosSun
+    const sinElSinSun = Math.sin(el) * sinSun
+    marchElevation(el, endMark, (_, IR, IM) => {
+      const ir0 = IR[0], ir1 = IR[1], ir2 = IR[2]
+      const im0 = IM[0], im1 = IM[1], im2 = IM[2]
+      const rowOff = j * SKY_W * 4
+      for (let i = 0; i < SKY_W; i++) {
+        const mu = cosElCosSun * cosSkyAz[i] + sinElSinSun
+        const kR = rayleighPhase(mu) + ISO
+        const kM = miePhase(mu) + ISO
+        const o = rowOff + i * 4
+        skyData[o] = ir0 * kR + im0 * kM
+        skyData[o + 1] = ir1 * kR + im1 * kM
+        skyData[o + 2] = ir2 * kR + im2 * kM
+        skyData[o + 3] = 1
+      }
+    }, 48)
   }
   // sky irradiance on level ground: the upper rows, cosine-weighted, both halves of the azimuth
   for (let j = 0; j < SKY_H; j++) {
@@ -211,17 +283,30 @@ const skyIrradiance: RGB = [0, 0, 0]
     }
   }
   // below the horizon: the sand, lit by the sun and the sky, seen through the air in between
-  const sun = SOLAR.map((v, c) => v * groundSun[c] * Math.sin(sunElevation)) as RGB
+  const groundBounce0 = SAND_ALBEDO[0] * (SOLAR[0] * groundSun[0] * sinSun + skyIrradiance[0]) / Math.PI
+  const groundBounce1 = SAND_ALBEDO[1] * (SOLAR[1] * groundSun[1] * sinSun + skyIrradiance[1]) / Math.PI
+  const groundBounce2 = SAND_ALBEDO[2] * (SOLAR[2] * groundSun[2] * sinSun + skyIrradiance[2]) / Math.PI
   for (let j = 0; j < SKY_H; j++) {
     const el = rows[j]
     if (el >= 0) continue
-    for (let i = 0; i < SKY_W; i++) {
-      const az = ((i + 0.5) / SKY_W) * Math.PI
-      march(el, az, [Infinity], (_, S, T) => {
-        const o = (j * SKY_W + i) * 4
-        for (let c = 0; c < 3; c++) skyData[o + c] = S[c] + T[c] * SAND_ALBEDO[c] * (sun[c] + skyIrradiance[c]) / Math.PI
-      }, 16)
-    }
+    const cosElCosSun = Math.cos(el) * cosSun
+    const sinElSinSun = Math.sin(el) * sinSun
+    marchElevation(el, endMark, (_, IR, IM, T) => {
+      const ir0 = IR[0], ir1 = IR[1], ir2 = IR[2]
+      const im0 = IM[0], im1 = IM[1], im2 = IM[2]
+      const g0 = T[0] * groundBounce0, g1 = T[1] * groundBounce1, g2 = T[2] * groundBounce2
+      const rowOff = j * SKY_W * 4
+      for (let i = 0; i < SKY_W; i++) {
+        const mu = cosElCosSun * cosSkyAz[i] + sinElSinSun
+        const kR = rayleighPhase(mu) + ISO
+        const kM = miePhase(mu) + ISO
+        const o = rowOff + i * 4
+        skyData[o] = ir0 * kR + im0 * kM + g0
+        skyData[o + 1] = ir1 * kR + im1 * kM + g1
+        skyData[o + 2] = ir2 * kR + im2 * kM + g2
+        skyData[o + 3] = 1
+      }
+    }, 16)
   }
 }
 
@@ -231,16 +316,35 @@ export const SAND_RADIANCE = new Color(...SAND_ALBEDO.map((a, c) => a * (SOLAR[c
 // ---- aerial perspective: inscatter (rgb) and transmittance (a) by (azimuth, elevation, sqrt distance)
 const apData = new Float32Array(AP_AZIMUTH * AP_ELEVATION * AP_SLICES * 4)
 {
+  const cosSun = Math.cos(sunElevation), sinSun = Math.sin(sunElevation)
+  const cosApAz = new Float64Array(AP_AZIMUTH)
+  for (let i = 0; i < AP_AZIMUTH; i++) cosApAz[i] = Math.cos((i / (AP_AZIMUTH - 1)) * Math.PI)
+  const kRs = new Float64Array(AP_AZIMUTH), kMs = new Float64Array(AP_AZIMUTH)
   const marks: number[] = []
   for (let s = 0; s < AP_SLICES; s++) marks.push(AP_FAR * ((s + 0.5) / AP_SLICES) ** 2)
   for (let j = 0; j < AP_ELEVATION; j++) {
     const el = AP_ELEVATIONS[0] + (AP_ELEVATIONS[1] - AP_ELEVATIONS[0]) * (j / (AP_ELEVATION - 1))
+    const cosElCosSun = Math.cos(el) * cosSun
+    const sinElSinSun = Math.sin(el) * sinSun
     for (let i = 0; i < AP_AZIMUTH; i++) {
-      const az = (i / (AP_AZIMUTH - 1)) * Math.PI
-      march(el, az, marks, (s, S, T) => {
-        apData.set([S[0], S[1], S[2], luminance(T) / luminance([1, 1, 1])], ((s * AP_ELEVATION + j) * AP_AZIMUTH + i) * 4)
-      }, 160)
+      const mu = cosElCosSun * cosApAz[i] + sinElSinSun
+      kRs[i] = rayleighPhase(mu) + ISO
+      kMs[i] = miePhase(mu) + ISO
     }
+    marchElevation(el, marks, (s, IR, IM, T) => {
+      const ir0 = IR[0], ir1 = IR[1], ir2 = IR[2]
+      const im0 = IM[0], im1 = IM[1], im2 = IM[2]
+      const trans = 0.2126 * T[0] + 0.7152 * T[1] + 0.0722 * T[2]
+      const base = (s * AP_ELEVATION + j) * AP_AZIMUTH * 4
+      for (let i = 0; i < AP_AZIMUTH; i++) {
+        const kR = kRs[i], kM = kMs[i]
+        const o = base + i * 4
+        apData[o] = ir0 * kR + im0 * kM
+        apData[o + 1] = ir1 * kR + im1 * kM
+        apData[o + 2] = ir2 * kR + im2 * kM
+        apData[o + 3] = trans
+      }
+    }, 160)
   }
 }
 

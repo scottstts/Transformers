@@ -59,20 +59,68 @@ function plateModes(): Mode[] {
 
 const PLATE = plateModes()
 
-/** Two-pole resonator bank over `drive` into `out` (each mode weighted by `weight`). */
-function ring(drive: Float32Array, out: Float32Array, modes: readonly Mode[], weight: (m: Mode) => number, rate: number, t60Scale: number): void {
+/** Two-pole resonator bank over `drive` (non-zero in `[0, driveEnd)`) into `out` (each mode weighted by `weight`). */
+function ring(drive: Float32Array, driveEnd: number, out: Float32Array, modes: readonly Mode[], weight: (m: Mode) => number, rate: number, t60Scale: number): void {
   const n = out.length
-  for (const m of modes) {
-    const theta = (2 * Math.PI * m.f) / rate
-    const rad = Math.exp(-6.91 / (m.t60 * t60Scale * rate))
-    const b1 = 2 * rad * Math.cos(theta), b2 = -rad * rad
-    const g = weight(m) * Math.sin(theta)
+  const count = modes.length
+  const b1s = new Float64Array(count), b2s = new Float64Array(count), gs = new Float64Array(count)
+  const twoPiInvRate = (2 * Math.PI) / rate
+  const decayScale = -6.91 / (t60Scale * rate)
+  for (let k = 0; k < count; k++) {
+    const m = modes[k]
+    const theta = twoPiInvRate * m.f
+    const rad = Math.exp(decayScale / m.t60)
+    b1s[k] = 2 * rad * Math.cos(theta)
+    b2s[k] = -rad * rad
+    gs[k] = weight(m) * Math.sin(theta)
+  }
+  let k = 0
+  for (; k + 3 < count; k += 4) {
+    const b10 = b1s[k], b20 = b2s[k], g0 = gs[k]
+    const b11 = b1s[k + 1], b21 = b2s[k + 1], g1 = gs[k + 1]
+    const b12 = b1s[k + 2], b22 = b2s[k + 2], g2 = gs[k + 2]
+    const b13 = b1s[k + 3], b23 = b2s[k + 3], g3 = gs[k + 3]
+    let y10 = 0, y20 = 0, y11 = 0, y21 = 0, y12 = 0, y22 = 0, y13 = 0, y23 = 0
+    for (let i = 0; i < driveEnd; i++) {
+      const d = drive[i]
+      const y0 = g0 * d + b10 * y10 + b20 * y20
+      const y1 = g1 * d + b11 * y11 + b21 * y21
+      const y2 = g2 * d + b12 * y12 + b22 * y22
+      const y3 = g3 * d + b13 * y13 + b23 * y23
+      out[i] += y0 + y1 + y2 + y3
+      y20 = y10; y10 = y0
+      y21 = y11; y11 = y1
+      y22 = y12; y12 = y2
+      y23 = y13; y13 = y3
+    }
+    for (let i = driveEnd; i < n; i++) {
+      const y0 = b10 * y10 + b20 * y20
+      const y1 = b11 * y11 + b21 * y21
+      const y2 = b12 * y12 + b22 * y22
+      const y3 = b13 * y13 + b23 * y23
+      out[i] += y0 + y1 + y2 + y3
+      y20 = y10; y10 = y0
+      y21 = y11; y11 = y1
+      y22 = y12; y12 = y2
+      y23 = y13; y13 = y3
+      if ((i & 255) === 0
+        && Math.abs(y10) + Math.abs(y20) + Math.abs(y11) + Math.abs(y21)
+        + Math.abs(y12) + Math.abs(y22) + Math.abs(y13) + Math.abs(y23) < 1e-12) break
+    }
+  }
+  for (; k < count; k++) {
+    const b1 = b1s[k], b2 = b2s[k], g = gs[k]
     let y1 = 0, y2 = 0
-    for (let i = 0; i < n; i++) {
+    for (let i = 0; i < driveEnd; i++) {
       const y = g * drive[i] + b1 * y1 + b2 * y2
       out[i] += y
-      y2 = y1
-      y1 = y
+      y2 = y1; y1 = y
+    }
+    for (let i = driveEnd; i < n; i++) {
+      const y = b1 * y1 + b2 * y2
+      out[i] += y
+      y2 = y1; y1 = y
+      if ((i & 255) === 0 && Math.abs(y1) + Math.abs(y2) < 1e-12) break
     }
   }
 }
@@ -85,62 +133,108 @@ export function strikeTake(variant: number, heavy: boolean, rate: number): Float
   // the contact: hard micro-contacts and the point's skid
   const drive = new Float32Array(n)
   const contacts = 2 + Math.floor(r() * 3)
+  let driveEnd = 0
   for (let c = 0; c < contacts; c++) {
     const at = c === 0 ? 0 : Math.round(r() * 0.012 * rate)
     const level = c === 0 ? 1 : 0.3 + 0.5 * r()
     const tau = (0.0008 + 0.002 * r()) * rate
-    for (let i = at; i < Math.min(n, at + Math.round(tau * 7)); i++) drive[i] += level * (r() * 2 - 1) * Math.exp(-(i - at) / tau)
+    const end = Math.min(n, at + Math.round(tau * 7))
+    if (end > driveEnd) driveEnd = end
+    const decay = Math.exp(-1 / tau)
+    let env = level
+    for (let i = at; i < end; i++) {
+      drive[i] += env * (r() * 2 - 1)
+      env *= decay
+    }
   }
   const skid = (heavy ? 0.06 : 0.035) * rate
-  for (let i = 0; i < Math.min(n, Math.round(skid * 5)); i++) drive[i] += 0.22 * (r() * 2 - 1) * Math.exp(-i / skid)
+  const skidEnd = Math.min(n, Math.round(skid * 5))
+  if (skidEnd > driveEnd) driveEnd = skidEnd
+  const skidDecay = Math.exp(-1 / skid)
+  let skidEnv = 0.22
+  for (let i = 0; i < skidEnd; i++) {
+    drive[i] += skidEnv * (r() * 2 - 1)
+    skidEnv *= skidDecay
+  }
   // the plate rings from it, struck somewhere new each take
-  ring(drive, out, PLATE, (m) => m.a * (0.2 + 0.8 * r()), rate, heavy ? 1.25 : 1)
+  ring(drive, driveEnd, out, PLATE, (m) => m.a * (0.2 + 0.8 * r()), rate, heavy ? 1.25 : 1)
   let plate = 0
-  for (let i = 0; i < n; i++) plate = Math.max(plate, Math.abs(out[i]))
+  for (let i = 0; i < n; i++) {
+    const v = Math.abs(out[i])
+    if (v > plate) plate = v
+  }
   // the crack of the contact itself on top
-  for (let i = 0; i < n; i++) out[i] += drive[i] * 0.45 * plate
+  const crackGain = 0.45 * plate
+  for (let i = 0; i < driveEnd; i++) out[i] += drive[i] * crackGain
   // the body's thud: low noise through a damped low resonance
   const thud = new Float32Array(n)
   const tt = (heavy ? 0.09 : 0.05) * rate
-  for (let i = 0; i < Math.min(n, Math.round(tt * 6)); i++) thud[i] = (r() * 2 - 1) * Math.exp(-i / tt)
+  const thudEnd = Math.min(n, Math.round(tt * 6))
+  const thudDecay = Math.exp(-1 / tt)
+  let thudEnv = 1
+  for (let i = 0; i < thudEnd; i++) {
+    thud[i] = (r() * 2 - 1) * thudEnv
+    thudEnv *= thudDecay
+  }
   const body = new Float32Array(n)
-  ring(thud, body, [{ f: 55 + 20 * r(), a: 1, t60: heavy ? 0.4 : 0.28 }, { f: 95 + 20 * r(), a: 0.5, t60: 0.2 }], (m) => m.a, rate, 1)
+  ring(thud, thudEnd, body, [{ f: 55 + 20 * r(), a: 1, t60: heavy ? 0.4 : 0.28 }, { f: 95 + 20 * r(), a: 0.5, t60: 0.2 }], (m) => m.a, rate, 1)
   let bodyPeak = 0
-  for (let i = 0; i < n; i++) bodyPeak = Math.max(bodyPeak, Math.abs(body[i]))
+  for (let i = 0; i < n; i++) {
+    const v = Math.abs(body[i])
+    if (v > bodyPeak) bodyPeak = v
+  }
   const thudLevel = (heavy ? 1.3 : 0.9) * plate / Math.max(1e-9, bodyPeak)
   for (let i = 0; i < n; i++) out[i] += body[i] * thudLevel
   // the lance's discharge: an arc's snaps thinning out, high-passed, a faint hiss under them
   const arc = new Float32Array(n)
   const arcTime = heavy ? 0.4 : 0.24
   let t = 0.004
+  let arcRawEnd = 0
   while (t < arcTime) {
     const k = Math.round(t * rate)
     const level = (0.4 + 0.6 * r()) * (1 - t / arcTime) ** 1.5
     const tau = (0.00015 + 0.0005 * r()) * rate
-    for (let i = k; i < Math.min(n, k + Math.round(tau * 6)); i++) arc[i] += level * (r() * 2 - 1) * Math.exp(-(i - k) / tau)
+    const end = Math.min(n, k + Math.round(tau * 6))
+    if (end > arcRawEnd) arcRawEnd = end
+    const decay = Math.exp(-1 / tau)
+    let env = level
+    for (let i = k; i < end; i++) {
+      arc[i] += env * (r() * 2 - 1)
+      env *= decay
+    }
     // snaps thin out as the discharge dies
     const rateNow = 900 * (1 - t / arcTime) + 60
     t += -Math.log(1 - r() * 0.999) / rateNow
   }
-  for (let i = 0; i < Math.min(n, Math.round(arcTime * rate)); i++) arc[i] += 0.06 * (r() * 2 - 1) * (1 - i / (arcTime * rate))
+  const hissEnd = Math.min(n, Math.round(arcTime * rate))
+  if (hissEnd > arcRawEnd) arcRawEnd = hissEnd
+  const invArcSamples = 1 / (arcTime * rate)
+  for (let i = 0; i < hissEnd; i++) arc[i] += 0.06 * (r() * 2 - 1) * (1 - i * invArcSamples)
+  const arcEnd = Math.min(n, arcRawEnd + 1)
   const hp = Math.exp((-2 * Math.PI * 1800) / rate)
   let prev = 0
-  for (let i = 0; i < n; i++) {
-    const x = arc[i]
-    arc[i] = x - prev * hp
-    prev = x
-  }
   let arcPeak = 0
-  for (let i = 0; i < n; i++) arcPeak = Math.max(arcPeak, Math.abs(arc[i]))
+  for (let i = 0; i < arcEnd; i++) {
+    const x = arc[i]
+    const y = x - prev * hp
+    arc[i] = y
+    prev = x
+    const v = Math.abs(y)
+    if (v > arcPeak) arcPeak = v
+  }
   const arcLevel = (heavy ? 0.5 : 0.42) * plate / Math.max(1e-9, arcPeak)
-  for (let i = 0; i < n; i++) out[i] += arc[i] * arcLevel
+  for (let i = 0; i < arcEnd; i++) out[i] += arc[i] * arcLevel
   // fade the tail, normalise
   const fade = Math.round(0.05 * rate)
   let peak = 0
   for (let i = 0; i < n; i++) {
     if (i > n - fade) out[i] *= (n - i) / fade
-    peak = Math.max(peak, Math.abs(out[i]))
+    const v = Math.abs(out[i])
+    if (v > peak) peak = v
   }
-  if (peak > 0) for (let i = 0; i < n; i++) out[i] *= 0.9 / peak
+  if (peak > 0) {
+    const norm = 0.9 / peak
+    for (let i = 0; i < n; i++) out[i] *= norm
+  }
   return out
 }

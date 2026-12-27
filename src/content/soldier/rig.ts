@@ -86,7 +86,6 @@ const TO_THREE = new Matrix4().makeRotationX(-Math.PI / 2)
 const DEG = Math.PI / 180
 const SIDES = [['L', 1], ['R', -1]] as const
 const X = new Vector3(1, 0, 0)
-const Y = new Vector3(0, 1, 0)
 const Z = new Vector3(0, 0, 1)
 
 export class SoldierRig {
@@ -105,7 +104,7 @@ export class SoldierRig {
   protected readonly auth: Matrix4[]
   private readonly poseQ: Quaternion[]
   private readonly ik: Record<'L' | 'R', { thigh: number; shin: number; foot: number; wheel: number; hipT: Vector3 }>
-  private readonly order: number[]
+  private readonly nonLegOrder: Int32Array
   /** the bones the pose drives, by name */
   private readonly named: {
     pelvis: number; spine: number; chest: number; neck: number; head: number
@@ -132,8 +131,9 @@ export class SoldierRig {
     this.ik = { L: leg('L'), R: leg('R') }
     const arm = (s: 'L' | 'R') => ({ upper: bone(`upperarm.${s}`), fore: bone(`forearm.${s}`), hand: bone(`hand.${s}`) })
     this.named = { pelvis: bone('pelvis'), spine: bone('spine'), chest: bone('chest'), neck: bone('neck'), head: bone('head'), arms: { L: arm('L'), R: arm('R') } }
-    // parents before children (the export lists them so; kept explicit)
-    this.order = manifest.bones.map((_, i) => i).sort((a, b) => depth(this.parent, a) - depth(this.parent, b))
+    // parents before children (excluding the pelvis and leg bones posed separately)
+    const order = manifest.bones.map((_, i) => i).sort((a, b) => depth(this.parent, a) - depth(this.parent, b))
+    this.nonLegOrder = Int32Array.from(order.filter((i) => i !== this.named.pelvis && !this.isLeg(i)))
   }
 
   /** Pose the skeleton and fill `world` and `rows`. */
@@ -161,14 +161,12 @@ export class SoldierRig {
 
     const W = this.auth
     const pelvis = this.named.pelvis
-    for (const i of this.order) {
+    W[pelvis].makeTranslation(0, 0, hipZ).multiply(_m.makeRotationX(p.lean * DEG)).multiply(_m1.makeRotationY(p.roll * DEG))
+    W[pelvis].premultiply(_body)
+    const order = this.nonLegOrder
+    for (let k = 0; k < order.length; k++) {
+      const i = order[k]
       const par = this.parent[i]
-      if (i === pelvis) {
-        W[i].makeTranslation(0, 0, hipZ).multiply(_m.makeRotationX(p.lean * DEG)).multiply(_m1.makeRotationY(p.roll * DEG))
-        W[i].premultiply(_body)
-        continue
-      }
-      if (this.isLeg(i)) continue
       _q.copy(this.restQ[i]).multiply(this.poseQ[i])
       _m.compose(this.restT[i], _q, ONE)
       W[i].multiplyMatrices(W[par], _m)
@@ -209,40 +207,64 @@ export class SoldierRig {
   private legs(p: SoldierPose): void {
     const d = this.dims
     const W = this.auth
-    const pelvisW = W[this.index.pelvis]
+    const pelvisW = W[this.named.pelvis]
     const L1 = d.thigh, L2 = d.shin
     const free = Math.min(1, Math.max(0, p.legsFree))
-    for (const [side, s] of SIDES) {
+    const needIk = free < 1
+    const needFk = free > 0
+    if (needIk) _pole.set(0, -1, 0).transformDirection(pelvisW)
+    if (needFk) _pelvisQ.setFromRotationMatrix(pelvisW)
+    for (let si = 0; si < 2; si++) {
+      const side = SIDES[si][0], s = SIDES[si][1]
       const leg = this.ik[side]
       const foot = p.feet[side]
       const fk = p.legs[side]
       const hip = _hip.copy(leg.hipT).applyMatrix4(pelvisW)
-      // IK: the ankle stands above an axle on the sand
-      _target.set(s * (d.stanceX + foot.lat), -foot.fwd, d.wheelRadius + d.ankleUp + foot.lift)
-      const v = _v.subVectors(_target, hip)
-      const dist = Math.min(Math.max(v.length(), Math.abs(L1 - L2) + 1e-4), L1 + L2 - 1e-4)
-      const dir = v.normalize()
-      const pole = _pole.set(0, -1, 0).transformDirection(pelvisW)
-      const sideAxis = _side.crossVectors(pole, dir)
-      if (sideAxis.lengthSq() < 1e-8) sideAxis.set(1, 0, 0)
-      sideAxis.normalize()
-      const a = Math.acos(clamp((L1 * L1 + dist * dist - L2 * L2) / (2 * L1 * dist)))
-      const knee = Math.PI - Math.acos(clamp((L1 * L1 + L2 * L2 - dist * dist) / (2 * L1 * L2)))
-      const thighDir = _t.copy(dir).applyAxisAngle(sideAxis, -a)
-      _z.copy(thighDir).negate()
-      _y.crossVectors(_z, sideAxis)
-      _qIk.setFromRotationMatrix(_m.makeBasis(sideAxis, _y, _z))
-      // FK: rest splay, swing and knee from the channels, under the tilted pelvis
-      _qFk.setFromRotationMatrix(pelvisW).multiply(this.restQ[leg.thigh]).multiply(_q.setFromAxisAngle(X, -fk.pitch * DEG))
-      const thighQ = _qIk.slerp(_qFk, free)
-      const kneeAngle = knee + (fk.knee * DEG - knee) * free
+      let thighQ: Quaternion
+      let kneeAngle: number
+      if (needIk) {
+        // IK: the ankle stands above an axle on the sand
+        _target.set(s * (d.stanceX + foot.lat), -foot.fwd, d.wheelRadius + d.ankleUp + foot.lift)
+        const v = _v.subVectors(_target, hip)
+        const dist = Math.min(Math.max(v.length(), Math.abs(L1 - L2) + 1e-4), L1 + L2 - 1e-4)
+        const dir = v.normalize()
+        const sideAxis = _side.crossVectors(_pole, dir)
+        if (sideAxis.lengthSq() < 1e-8) sideAxis.set(1, 0, 0)
+        sideAxis.normalize()
+        const a = Math.acos(clamp((L1 * L1 + dist * dist - L2 * L2) / (2 * L1 * dist)))
+        const knee = Math.PI - Math.acos(clamp((L1 * L1 + L2 * L2 - dist * dist) / (2 * L1 * L2)))
+        const thighDir = _t.copy(dir).applyAxisAngle(sideAxis, -a)
+        _z.copy(thighDir).negate()
+        _y.crossVectors(_z, sideAxis)
+        _qIk.setFromRotationMatrix(_m.makeBasis(sideAxis, _y, _z))
+        if (needFk) {
+          _qFk.copy(_pelvisQ).multiply(this.restQ[leg.thigh]).multiply(_q.setFromAxisAngle(X, -fk.pitch * DEG))
+          thighQ = _qIk.slerp(_qFk, free)
+          kneeAngle = knee + (fk.knee * DEG - knee) * free
+        } else {
+          thighQ = _qIk
+          kneeAngle = knee
+        }
+      } else {
+        // FK only: rest splay, swing and knee from the channels, under the tilted pelvis
+        thighQ = _qFk.copy(_pelvisQ).multiply(this.restQ[leg.thigh]).multiply(_q.setFromAxisAngle(X, -fk.pitch * DEG))
+        kneeAngle = fk.knee * DEG
+      }
       W[leg.thigh].compose(hip, thighQ, ONE)
       W[leg.shin].multiplyMatrices(W[leg.thigh], _m.makeTranslation(0, 0, -L1)).multiply(_m1.makeRotationX(kneeAngle))
       // foot: upright and turned by its yaw on the sand; following the shin when free
       _ankle.set(0, 0, -L2).applyMatrix4(W[leg.shin])
-      _qIk.setFromAxisAngle(Z, foot.yaw * DEG)
-      _qFk.setFromRotationMatrix(W[leg.shin]).multiply(this.restQ[leg.foot])
-      W[leg.foot].compose(_ankle, _qIk.slerp(_qFk, free), ONE)
+      let footQ: Quaternion
+      if (needIk && needFk) {
+        _qIk.setFromAxisAngle(Z, foot.yaw * DEG)
+        _qFk.setFromRotationMatrix(W[leg.shin]).multiply(this.restQ[leg.foot])
+        footQ = _qIk.slerp(_qFk, free)
+      } else if (needIk) {
+        footQ = _qIk.setFromAxisAngle(Z, foot.yaw * DEG)
+      } else {
+        footQ = _qFk.setFromRotationMatrix(W[leg.shin]).multiply(this.restQ[leg.foot])
+      }
+      W[leg.foot].compose(_ankle, footQ, ONE)
       W[leg.wheel].multiplyMatrices(W[leg.foot], _m.makeTranslation(0, 0, -d.ankleUp)).multiply(_m1.makeRotationX(p.spin))
     }
   }
@@ -256,12 +278,18 @@ function depth(parent: Int32Array, i: number): number {
 
 const clamp = (x: number): number => Math.min(1, Math.max(-1, x))
 
-/** Blender Euler 'XYZ' (radians) as a quaternion. */
+/** Blender Euler 'XYZ' (radians) as a quaternion: qZ * qY * qX. */
 function eulerXYZ(x: number, y: number, z: number, out: Quaternion): Quaternion {
-  _qa.setFromAxisAngle(Z, z)
-  _qb.setFromAxisAngle(Y, y)
-  _qc.setFromAxisAngle(X, x)
-  return out.copy(_qa).multiply(_qb).multiply(_qc)
+  const hx = x * 0.5, hy = y * 0.5, hz = z * 0.5
+  const cx = Math.cos(hx), sx = Math.sin(hx)
+  const cy = Math.cos(hy), sy = Math.sin(hy)
+  const cz = Math.cos(hz), sz = Math.sin(hz)
+  return out.set(
+    sx * cy * cz - cx * sy * sz,
+    cx * sy * cz + sx * cy * sz,
+    cx * cy * sz - sx * sy * cz,
+    cx * cy * cz + sx * sy * sz,
+  )
 }
 
 const ONE = new Vector3(1, 1, 1)
@@ -270,9 +298,7 @@ const _body = new Matrix4()
 const _m = new Matrix4()
 const _m1 = new Matrix4()
 const _q = new Quaternion()
-const _qa = new Quaternion()
-const _qb = new Quaternion()
-const _qc = new Quaternion()
+const _pelvisQ = new Quaternion()
 const _qIk = new Quaternion()
 const _qFk = new Quaternion()
 const _hip = new Vector3()

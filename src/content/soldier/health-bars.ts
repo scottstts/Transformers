@@ -110,11 +110,13 @@ export class HealthBars {
     this.geometry.instanceCount = n
     this.mesh.visible = n > 0
     if (!n) return
-    for (const a of [this.a0, this.a1]) {
-      a.clearUpdateRanges()
-      a.addUpdateRange(0, n * 4)
-      a.needsUpdate = true
-    }
+    const len = n * 4
+    this.a0.clearUpdateRanges()
+    this.a0.addUpdateRange(0, len)
+    this.a0.needsUpdate = true
+    this.a1.clearUpdateRanges()
+    this.a1.addUpdateRange(0, len)
+    this.a1.needsUpdate = true
   }
 
   /** Show one bar for a shader compile, or hide them again. */

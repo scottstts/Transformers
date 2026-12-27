@@ -1,6 +1,6 @@
 import { pushOut, type Contact } from '../../../game/collide'
 import { districtAt, type CitadelPlan, type Xz } from './plan'
-import { insidePolygon } from './polygon'
+import { cellOf, flattenPolygon, gridOver, insideFlatPolygon } from './polygon'
 
 /**
  * Where each district's garrison stands at peace and the beats it walks
@@ -17,19 +17,73 @@ import { insidePolygon } from './polygon'
 
 /** A soldier's radius against the scenery (m): the beat points keep it clear (game/enemies/soldier.ts). */
 const BODY = 0.62
+const FLOOR_BIN = 16
+
+/** Spatial index over the floor polygons (fort frame) so beat placement tests only local pieces. */
+function floorIndex(plan: CitadelPlan): (x: number, z: number) => boolean {
+  const { x0, z0, x1, z1 } = plan.bounds
+  const grid = gridOver(x0 - FLOOR_BIN, z0 - FLOOR_BIN, x1 + FLOOR_BIN, z1 + FLOOR_BIN, FLOOR_BIN)
+  const pieces = plan.floor.map((f) => {
+    const verts = flattenPolygon(f.polygon)
+    let bx0 = Infinity, bz0 = Infinity, bx1 = -Infinity, bz1 = -Infinity
+    for (let i = 0; i < verts.length; i += 2) {
+      const x = verts[i], z = verts[i + 1]
+      if (x < bx0) bx0 = x
+      if (z < bz0) bz0 = z
+      if (x > bx1) bx1 = x
+      if (z > bz1) bz1 = z
+    }
+    return { verts, x0: bx0, z0: bz0, x1: bx1, z1: bz1 }
+  })
+  const counts = new Int32Array(grid.nx * grid.nz + 1)
+  const inv = 1 / FLOOR_BIN
+  for (let p = 0; p < pieces.length; p++) {
+    const pc = pieces[p]
+    const i0 = Math.floor((pc.x0 - grid.x0) * inv), i1 = Math.floor((pc.x1 - grid.x0) * inv)
+    const j0 = Math.floor((pc.z0 - grid.z0) * inv), j1 = Math.floor((pc.z1 - grid.z0) * inv)
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) counts[j * grid.nx + i + 1]++
+  }
+  for (let b = 0; b < counts.length - 1; b++) counts[b + 1] += counts[b]
+  const items = new Int32Array(counts[counts.length - 1])
+  const fill = counts.slice()
+  for (let p = 0; p < pieces.length; p++) {
+    const pc = pieces[p]
+    const i0 = Math.floor((pc.x0 - grid.x0) * inv), i1 = Math.floor((pc.x1 - grid.x0) * inv)
+    const j0 = Math.floor((pc.z0 - grid.z0) * inv), j1 = Math.floor((pc.z1 - grid.z0) * inv)
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) items[fill[j * grid.nx + i]++] = p
+  }
+  return (x: number, z: number): boolean => {
+    const b = cellOf(grid, x, z)
+    if (b < 0) return false
+    const end = counts[b + 1]
+    for (let k = counts[b]; k < end; k++) {
+      const pc = pieces[items[k]]
+      if (x >= pc.x0 && x <= pc.x1 && z >= pc.z0 && z <= pc.z1 && insideFlatPolygon(pc.verts, x, z)) return true
+    }
+    return false
+  }
+}
 
 export function planPosts(plan: CitadelPlan): void {
   const contact: Contact = { nx: 0, nz: 0, depth: 0 }
   const outer = plan.gates.filter((g) => g.kind === 'outer')
+  const onFloor = floorIndex(plan)
+  const q = { x: 0, z: 0 }
+  const probe = { x: 0, z: 0 }
   const settle = (p: Xz, sector: number): Xz | null => {
-    const q = { x: p[0], z: p[1] }
+    q.x = p[0]; q.z = p[1]
     for (let i = 0; i < 4 && pushOut(q, BODY + 0.05, plan.segments, plan.circles, contact); i++) { /* pushed clear */ }
-    if (pushOut({ x: q.x, z: q.z }, BODY, plan.segments, plan.circles, contact)) return null
-    if (!plan.floor.some((f) => insidePolygon(f.polygon, q.x, q.z))) return null
+    probe.x = q.x; probe.z = q.z
+    if (pushOut(probe, BODY, plan.segments, plan.circles, contact)) return null
+    if (!onFloor(q.x, q.z)) return null
     return districtAt(plan, outer, q.x, q.z) === sector ? [q.x, q.z] : null
   }
   const post = (sector: number, yaw: number, beat: Xz[]): boolean => {
-    const clear = beat.map((p) => settle(p, sector)).filter((p): p is Xz => p !== null)
+    const clear: Xz[] = []
+    for (let i = 0; i < beat.length; i++) {
+      const settled = settle(beat[i], sector)
+      if (settled !== null) clear.push(settled)
+    }
     if (clear.length < 2) return false
     plan.posts.push({ at: clear[0], yaw, beat: clear, sector })
     return true

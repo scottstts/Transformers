@@ -319,12 +319,18 @@ export class SunShadowNode extends ShadowBaseNode {
       const remaining = float(1).toVar()
       for (let i = 0; i < this.nodes.length; i++) {
         const level = levels.element(i).toVar()
-        const fx = float(1).sub(smoothstep(level.z.mul(1 - BLEND), level.z, abs(p.x.sub(level.x))))
+        const halfX = abs(level.z)
+        const fx = float(1).sub(smoothstep(halfX.mul(1 - BLEND), halfX, abs(p.x.sub(level.x))))
         const fy = float(1).sub(smoothstep(level.w.mul(1 - BLEND), level.w, abs(p.y.sub(level.y))))
         const fade = fx.mul(fy)
         const weight = fade.mul(remaining).toVar()
         If(weight.greaterThan(0), () => {
-          sum.addAssign(vec4(this.nodes[i] as unknown as Node<'vec4'>).mul(weight))
+          // Negative z encodes an empty static level (no casters in its footprint): lit without sampling its map.
+          If(level.z.greaterThan(0), () => {
+            sum.addAssign(vec4(this.nodes[i] as unknown as Node<'vec4'>).mul(weight))
+          }).Else(() => {
+            sum.addAssign(vec4(weight))
+          })
         })
         remaining.mulAssign(float(1).sub(fade))
       }
@@ -368,7 +374,8 @@ export class SunShadowNode extends ShadowBaseNode {
       s.cz = cz
       s.dirty = false
       s.empty = !occupied
-      this._levels[i].set(cx, cy, s.halfX * (1 - GUARD), s.halfY * (1 - GUARD))
+      const extentX = s.halfX * (1 - GUARD)
+      this._levels[i].set(cx, cy, s.empty ? -extentX : extentX, s.halfY * (1 - GUARD))
       if (!draw) continue
       const light = this.lights[i]
       _centre.set(cx, cy, cz + this.options.margin).applyMatrix4(this.orientation)

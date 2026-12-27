@@ -46,12 +46,20 @@ export class Footprints {
 		geometry.setAttribute( 'print', this.print );
 		geometry.setAttribute( 'frame', this.frame );
 		const index = new Uint16Array( CAPACITY * 6 );
-		for ( let q = 0; q < CAPACITY; q ++ ) index.set( [ q * 4, q * 4 + 2, q * 4 + 1, q * 4 + 1, q * 4 + 2, q * 4 + 3 ], q * 6 );
+		for ( let q = 0; q < CAPACITY; q ++ ) {
+
+			const v = q * 4, o = q * 6;
+			index[ o ] = v; index[ o + 1 ] = v + 2; index[ o + 2 ] = v + 1;
+			index[ o + 3 ] = v + 1; index[ o + 4 ] = v + 2; index[ o + 5 ] = v + 3;
+
+		}
 		geometry.setIndex( new THREE.BufferAttribute( index, 1 ) );
+		geometry.setDrawRange( 0, 0 );
 		this.mesh = new THREE.Mesh( geometry, this.material( terrain ) );
 		this.mesh.frustumCulled = false;
 		this.mesh.receiveShadow = true;
 		this.mesh.renderOrder = 1;
+		this.mesh.visible = false;
 		scene.add( this.mesh );
 
 	}
@@ -61,27 +69,52 @@ export class Footprints {
 
 		const q = this.written % CAPACITY;
 		const fx = forward.x, fz = forward.z;
+		const cx = center.x, cz = center.z;
 		const hl = length * 0.5, hw = width * 0.5;
 		const el = hl + RIM, ew = hw + RIM;
 		const P = this.position.array as Float32Array, T = this.print.array as Float32Array, F = this.frame.array as Float32Array;
+		const tNow = this.time.value;
+		const base = q * 4;
+		let p = base * 3, t = base * 4;
 		// corners: (along, across) in metres; across = (-fz, fx)
-		const corners = [ [ - el, ew ], [ - el, - ew ], [ el, ew ], [ el, - ew ] ];
-		for ( let k = 0; k < 4; k ++ ) {
+		const fxEl = fx * el, fzEl = fz * el, fxEw = fx * ew, fzEw = fz * ew;
 
-			const [ a, c ] = corners[ k ];
-			const i = q * 4 + k;
-			P.set( [ center.x + fx * a - fz * c, LIFT, center.z + fz * a + fx * c ], i * 3 );
-			T.set( [ a, c, this.time.value, strength ], i * 4 );
-			F.set( [ fx, fz, hl, hw ], i * 4 );
+		P[ p ] = cx - fxEl - fzEw; P[ p + 1 ] = LIFT; P[ p + 2 ] = cz - fzEl + fxEw;
+		T[ t ] = - el; T[ t + 1 ] = ew; T[ t + 2 ] = tNow; T[ t + 3 ] = strength;
+		F[ t ] = fx; F[ t + 1 ] = fz; F[ t + 2 ] = hl; F[ t + 3 ] = hw;
 
-		}
-		for ( const [ attr, size ] of [ [ this.position, 3 ], [ this.print, 4 ], [ this.frame, 4 ] ] as const ) {
+		p += 3; t += 4;
+		P[ p ] = cx - fxEl + fzEw; P[ p + 1 ] = LIFT; P[ p + 2 ] = cz - fzEl - fxEw;
+		T[ t ] = - el; T[ t + 1 ] = - ew; T[ t + 2 ] = tNow; T[ t + 3 ] = strength;
+		F[ t ] = fx; F[ t + 1 ] = fz; F[ t + 2 ] = hl; F[ t + 3 ] = hw;
 
-			attr.addUpdateRange( q * 4 * size, 4 * size );
-			attr.needsUpdate = true;
+		p += 3; t += 4;
+		P[ p ] = cx + fxEl - fzEw; P[ p + 1 ] = LIFT; P[ p + 2 ] = cz + fzEl + fxEw;
+		T[ t ] = el; T[ t + 1 ] = ew; T[ t + 2 ] = tNow; T[ t + 3 ] = strength;
+		F[ t ] = fx; F[ t + 1 ] = fz; F[ t + 2 ] = hl; F[ t + 3 ] = hw;
 
-		}
+		p += 3; t += 4;
+		P[ p ] = cx + fxEl + fzEw; P[ p + 1 ] = LIFT; P[ p + 2 ] = cz + fzEl - fxEw;
+		T[ t ] = el; T[ t + 1 ] = - ew; T[ t + 2 ] = tNow; T[ t + 3 ] = strength;
+		F[ t ] = fx; F[ t + 1 ] = fz; F[ t + 2 ] = hl; F[ t + 3 ] = hw;
+
+		this.position.addUpdateRange( base * 3, 12 );
+		this.position.needsUpdate = true;
+		this.print.addUpdateRange( base * 4, 16 );
+		this.print.needsUpdate = true;
+		this.frame.addUpdateRange( base * 4, 16 );
+		this.frame.needsUpdate = true;
 		this.written ++;
+		if ( this.written <= CAPACITY ) this.mesh.geometry.setDrawRange( 0, this.written * 6 );
+		this.mesh.visible = true;
+
+	}
+
+	warm( on: boolean ): void {
+
+		const count = Math.min( this.written, CAPACITY );
+		this.mesh.geometry.setDrawRange( 0, on && count === 0 ? 6 : count * 6 );
+		this.mesh.visible = on || count > 0;
 
 	}
 
@@ -130,6 +163,7 @@ export class Footprints {
 			pressed: float( 1 ).sub( smoothstep( - 0.04, 0.02, d ) ),
 			depth: DEPTH,
 			land: terrain.decal(),
+			grain,
 			opacity: float( 1 ).sub( smoothstep( RIM * 0.55, RIM * 0.95, d ) ).mul( float( 1 ).sub( smoothstep( LIFE * 0.6, LIFE, age ) ) ),
 		} );
 

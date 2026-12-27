@@ -96,12 +96,20 @@ export function decodeSoldierAsset(manifest: SoldierManifest, buffer: ArrayBuffe
 /** Positions (dequantized), octahedral normals, bone indices (float, one per vertex) and the index. */
 export function decodeSoldierGeometry(buffer: ArrayBuffer, record: SoldierMeshRecord): BufferGeometry {
   const n = record.count
-  const quantized = new Int16Array(buffer, record.position, n * 3)
-  const position = new Float32Array(n * 3)
-  for (let axis = 0; axis < 3; axis++) {
-    const lo = record.min[axis]
-    const span = (record.max[axis] - lo) / 65535
-    for (let i = 0; i < n; i++) position[i * 3 + axis] = lo + (quantized[i * 3 + axis] + 32768) * span
+  const len = n * 3
+  const quantized = new Int16Array(buffer, record.position, len)
+  const position = new Float32Array(len)
+  const lo0 = record.min[0], lo1 = record.min[1], lo2 = record.min[2]
+  const s0 = (record.max[0] - lo0) / 65535
+  const s1 = (record.max[1] - lo1) / 65535
+  const s2 = (record.max[2] - lo2) / 65535
+  const b0 = lo0 + 32768 * s0
+  const b1 = lo1 + 32768 * s1
+  const b2 = lo2 + 32768 * s2
+  for (let i = 0; i < len; i += 3) {
+    position[i] = b0 + quantized[i] * s0
+    position[i + 1] = b1 + quantized[i + 1] * s1
+    position[i + 2] = b2 + quantized[i + 2] * s2
   }
   const bones = new Uint8Array(buffer, record.bone, n)
   const bone = new Float32Array(n)
@@ -111,20 +119,24 @@ export function decodeSoldierGeometry(buffer: ArrayBuffer, record: SoldierMeshRe
   geometry.setAttribute('boneIndex', new BufferAttribute(bone, 1))
   if (record.normal !== undefined) {
     const octahedral = new Int16Array(buffer, record.normal, n * 2)
-    const normal = new Float32Array(n * 3)
-    for (let i = 0; i < n; i++) {
-      let x = octahedral[i * 2] / 32767
-      let y = octahedral[i * 2 + 1] / 32767
-      const z = 1 - Math.abs(x) - Math.abs(y)
+    const normal = new Float32Array(len)
+    const inv = 1 / 32767
+    for (let i = 0, o2 = 0, o3 = 0; i < n; i++, o2 += 2, o3 += 3) {
+      let x = octahedral[o2] * inv
+      let y = octahedral[o2 + 1] * inv
+      const ax = x < 0 ? -x : x, ay = y < 0 ? -y : y
+      const z = 1 - ax - ay
       if (z < 0) {
-        const ox = x
-        x = (1 - Math.abs(y)) * Math.sign(ox || 1)
-        y = (1 - Math.abs(ox)) * Math.sign(y || 1)
+        const nx = (1 - ay) * (x < 0 ? -1 : 1)
+        const ny = (1 - ax) * (y < 0 ? -1 : 1)
+        x = nx
+        y = ny
       }
-      const length = Math.hypot(x, y, z) || 1
-      normal[i * 3] = x / length
-      normal[i * 3 + 1] = y / length
-      normal[i * 3 + 2] = z / length
+      const lenSq = x * x + y * y + z * z
+      const invLen = lenSq > 0 ? 1 / Math.sqrt(lenSq) : 1
+      normal[o3] = x * invLen
+      normal[o3 + 1] = y * invLen
+      normal[o3 + 2] = z * invLen
     }
     geometry.setAttribute('normal', new BufferAttribute(normal, 3))
   }

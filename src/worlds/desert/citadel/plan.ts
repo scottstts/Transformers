@@ -219,6 +219,29 @@ function route(plan: CitadelPlan): number[][] {
   return nav
 }
 
+const sectorBoundsCache = new WeakMap<readonly Sector[], Float64Array>()
+
+function sectorBounds(sectors: readonly Sector[]): Float64Array {
+  let bounds = sectorBoundsCache.get(sectors)
+  if (bounds) return bounds
+  bounds = new Float64Array(sectors.length * 4)
+  for (let i = 0; i < sectors.length; i++) {
+    const poly = sectors[i].polygon
+    let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity
+    for (let k = 0; k < poly.length; k++) {
+      const x = poly[k][0], z = poly[k][1]
+      if (x < x0) x0 = x
+      if (z < z0) z0 = z
+      if (x > x1) x1 = x
+      if (z > z1) z1 = z
+    }
+    const o = i * 4
+    bounds[o] = x0; bounds[o + 1] = z0; bounds[o + 2] = x1; bounds[o + 3] = z1
+  }
+  sectorBoundsCache.set(sectors, bounds)
+  return bounds
+}
+
 /**
  * The district a fort-frame point stands in, from the polygons: the highest
  * tier's where they nest (the crown sits within the inner ward's outline),
@@ -226,8 +249,15 @@ function route(plan: CitadelPlan): number[][] {
  * `CitadelDistricts` rasterizes this for the game's lookups.
  */
 export function districtAt(plan: Pick<CitadelPlan, 'sectors'>, outerGates: ReadonlyArray<Pick<Gate, 'at' | 'out' | 'inside' | 'width'>>, x: number, z: number): number {
+  const sectors = plan.sectors
+  const bounds = sectorBounds(sectors)
   let best = -1
-  for (const s of plan.sectors) if (insidePolygon(s.polygon, x, z) && (best < 0 || s.tier > plan.sectors[best].tier)) best = s.index
+  for (let i = 0; i < sectors.length; i++) {
+    const o = i * 4
+    if (x < bounds[o] || x > bounds[o + 2] || z < bounds[o + 1] || z > bounds[o + 3]) continue
+    const s = sectors[i]
+    if ((best < 0 || s.tier > sectors[best].tier) && insidePolygon(s.polygon, x, z)) best = s.index
+  }
   if (best >= 0) return best
   for (const g of outerGates) {
     const ux = g.inside[0] - g.at[0], uz = g.inside[1] - g.at[1]
@@ -235,8 +265,13 @@ export function districtAt(plan: Pick<CitadelPlan, 'sectors'>, outerGates: Reado
     const along = ((x - g.at[0]) * ux + (z - g.at[1]) * uz) / length
     const across = Math.abs((x - g.at[0]) * uz - (z - g.at[1]) * ux) / length
     if (along >= 0 && along <= length && across <= g.width / 2 + 1) {
-      for (const s of plan.sectors) if (insidePolygon(s.polygon, g.inside[0], g.inside[1])) return s.index
+      const gx = g.inside[0], gz = g.inside[1]
+      for (let i = 0; i < sectors.length; i++) {
+        const o = i * 4
+        if (gx < bounds[o] || gx > bounds[o + 2] || gz < bounds[o + 1] || gz > bounds[o + 3]) continue
+        if (insidePolygon(sectors[i].polygon, gx, gz)) return sectors[i].index
+      }
     }
   }
-  return plan.sectors.length
+  return sectors.length
 }
